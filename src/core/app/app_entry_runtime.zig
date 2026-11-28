@@ -347,6 +347,8 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // `App.init` built the app in a local and copied it here: whatever holds
     // a pointer to the app needs this address instead.
     if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit(&app.main_agent);
+    if (@hasDecl(App, "configureCodeCde")) app.configureCodeCde();
+    if (@hasDecl(App, "reportUserCommandProblems")) app.reportUserCommandProblems();
     var app_needs_deinit = true;
     defer if (app_needs_deinit) {
         if (comptime cooperative) {

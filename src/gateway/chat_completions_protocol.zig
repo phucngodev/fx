@@ -9,6 +9,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
+const tool_argument_repair = @import("../core/tooling/tool_argument_repair.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
 const served_model = @import("../core/config/served_model.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
@@ -1015,7 +1016,15 @@ pub const Reducer = struct {
             errdefer self.alloc.free(id);
             const name = try tool.name.toOwnedSlice(self.alloc);
             errdefer self.alloc.free(name);
-            const arguments = try tool.arguments.toOwnedSlice(self.alloc);
+            const raw_arguments = try tool.arguments.toOwnedSlice(self.alloc);
+            const repaired = tool_argument_repair.repair(self.alloc, name, raw_arguments) catch |err| {
+                self.alloc.free(raw_arguments);
+                return err;
+            };
+            const arguments = if (repaired) |fixed| blk: {
+                self.alloc.free(raw_arguments);
+                break :blk fixed;
+            } else raw_arguments;
             errdefer self.alloc.free(arguments);
             try calls.append(self.alloc, .{ .id = id, .name = name, .arguments_json = arguments });
         }

@@ -727,6 +727,7 @@ const HintRowRight = struct {
 };
 
 fn buildModelHintLine(approval_active: bool, ctx: RenderContext, width: u16, out: []u8) []const u8 {
+    if (!ctx.statusline_enabled) return "";
     return ui_render.buildHintLine(
         approval_active,
         ctx.has_api_key or (ctx.auth_picker.active and ctx.auth_picker.include_skip),

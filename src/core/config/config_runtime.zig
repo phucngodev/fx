@@ -102,9 +102,11 @@ pub const Settings = struct {
     /// Null uses `fx-sandbox`. Profile-only.
     sandbox_project: ?[]const u8 = null,
     statusline_context: ?bool = null,
+    statusline_enabled: ?bool = null,
     statusline_session: ?bool = null,
     statusline_workspace: ?bool = null,
     session_titles: ?bool = null,
+    show_thinking: ?bool = null,
     /// Ping a waiting Claude conversation's prompt cache so it stays alive.
     cache_warming: ?bool = null,
     /// Name the Rex session after the chat's title. Profile-only.
@@ -203,8 +205,10 @@ pub const ConfigSources = struct {
     prompt_history_enabled: ConfigSource = .compiled_default,
     experimental_hooks: ConfigSource = .compiled_default,
     statusline_context: ConfigSource = .compiled_default,
+    statusline_enabled: ConfigSource = .compiled_default,
     statusline_session: ConfigSource = .compiled_default,
     session_titles: ConfigSource = .compiled_default,
+    show_thinking: ConfigSource = .compiled_default,
     cache_warming: ConfigSource = .compiled_default,
     rex_session_rename: ConfigSource = .compiled_default,
     message_background: ConfigSource = .compiled_default,
@@ -1305,6 +1309,7 @@ fn hasLegacyWorkspacePreferences(root: std.json.Value) bool {
             "fast_mode_model_bound",
             "slash_menu_categories",
             "collapse_tool_calls",
+            "show_thinking",
         }) |key| {
             if (workspace.contains(key)) return true;
         }
@@ -1314,6 +1319,7 @@ fn hasLegacyWorkspacePreferences(root: std.json.Value) bool {
         if (workspace.get("status_line")) |value| {
             if (value == .object and
                 (value.object.contains("context") or
+                    value.object.contains("enabled") or
                     value.object.contains("session")))
             {
                 return true;
@@ -1394,12 +1400,14 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.slash_menu_categories != null) sources.slash_menu_categories = source;
     if (settings.collapse_tool_calls != null) sources.collapse_tool_calls = source;
     if (settings.session_titles != null) sources.session_titles = source;
+    if (settings.show_thinking != null) sources.show_thinking = source;
     if (settings.cache_warming != null) sources.cache_warming = source;
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
     if (settings.message_background != null) sources.message_background = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
     if (settings.experimental_hooks != null) sources.experimental_hooks = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
+    if (settings.statusline_enabled != null) sources.statusline_enabled = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
     if (settings.notification_turn_end != null) sources.notification_turn_end = source;
     if (settings.notification_attention_required != null) sources.notification_attention_required = source;
@@ -2393,6 +2401,12 @@ fn parseProfileOnlyFields(
         settings.session_titles = value.bool;
     }
 
+    if (root.object.get("show_thinking")) |show_thinking_value| {
+        const value = show_thinking_value;
+        if (value != .bool) return error.InvalidShowThinkingType;
+        settings.show_thinking = value.bool;
+    }
+
     if (root.object.get("cache_warming")) |value| {
         if (value != .bool) return error.InvalidCacheWarmingType;
         settings.cache_warming = value.bool;
@@ -2472,6 +2486,10 @@ fn parseProfileOnlyFields(
             if (value.object.get("context")) |v| {
                 if (v != .bool) return error.InvalidStatusLineContextType;
                 settings.statusline_context = v.bool;
+            }
+            if (value.object.get("enabled")) |v| {
+                if (v != .bool) return error.InvalidStatusLineEnabledType;
+                settings.statusline_enabled = v.bool;
             }
             if (value.object.get("session")) |v| {
                 if (v != .bool) return error.InvalidStatusLineSessionType;
@@ -2705,6 +2723,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.slash_menu_categories) |value| target.slash_menu_categories = value;
     if (incoming.collapse_tool_calls) |value| target.collapse_tool_calls = value;
     if (incoming.session_titles) |value| target.session_titles = value;
+    if (incoming.show_thinking) |value| target.show_thinking = value;
     if (incoming.cache_warming) |value| target.cache_warming = value;
     if (incoming.rex_session_rename) |value| target.rex_session_rename = value;
     if (incoming.message_background) |value| target.message_background = value;
@@ -2741,6 +2760,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     }
 
     if (incoming.statusline_context) |value| target.statusline_context = value;
+    if (incoming.statusline_enabled) |value| target.statusline_enabled = value;
     if (incoming.statusline_session) |value| target.statusline_session = value;
     if (incoming.statusline_workspace) |value| target.statusline_workspace = value;
     if (incoming.notification_turn_end) |value| target.notification_turn_end = value;
@@ -4791,6 +4811,16 @@ test "global statusline fields parse and merge independently" {
     try std.testing.expectEqual(true, target.statusline_context.?);
     try std.testing.expectEqual(true, target.statusline_session.?);
     try std.testing.expectEqual(true, target.statusline_workspace.?);
+}
+
+test "status line enabled and show thinking parse from settings json" {
+    const alloc = std.testing.allocator;
+    var settings = try parseSettingsJson(alloc,
+        \\{"status_line":{"enabled":false},"show_thinking":true}
+    );
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(false, settings.statusline_enabled.?);
+    try std.testing.expectEqual(true, settings.show_thinking.?);
 }
 
 test "global statusline rejects malformed fields and ignores a non-object group" {

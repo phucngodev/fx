@@ -170,9 +170,10 @@ const sound_child_descriptions = [_][]const u8{
     "Play extra interaction sounds when sound is on",
     "Play a sound when a turn finishes",
 };
-const status_line_children = [_][]const u8{ "context", "session", "workspace" };
+const status_line_children = [_][]const u8{ "context", "enabled", "session", "workspace" };
 const status_line_child_descriptions = [_][]const u8{
     "Show context usage in the footer",
+    "Show the whole status line in the footer",
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
@@ -227,6 +228,7 @@ pub const keys = [_]Key{
     .{ .name = "sandbox_team", .where = .profile, .kind = .string, .text = .resource_name, .description = "Vercel team slug the remote runner copies the repository into; unset uses the Vercel CLI's current team" },
     .{ .name = "session_titles", .where = .profile, .kind = .boolean, .description = "Name each session from its first prompt" },
     .{ .name = "shortcuts", .where = .profile, .kind = .shortcuts, .map = true, .top_level_only = true, .description = "Personal key shortcuts: a key chord such as ctrl+1 or alt+m runs one fx command line, such as \"/fast\", or a saved model preset" },
+    .{ .name = "show_thinking", .where = .profile, .kind = .boolean, .description = "Stream the model's raw thinking text into the transcript" },
     // Retired, but still read so that fx can explain the migration.
     .{ .name = "skill_match_fuzzy", .where = .profile, .kind = .refused, .description = "No longer supported; fx refuses a file that sets it, so remove it" },
     .{ .name = "skill_symlink_authorities", .where = .profile, .kind = .strings, .description = "Absolute directories that symlinked skills may resolve into" },
@@ -479,7 +481,7 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
     const child = unknownPart("status_line.contxt").?;
     try std.testing.expectEqualStrings("contxt", child.name);
     try std.testing.expectEqualStrings("status_line", child.parent.?);
-    try std.testing.expectEqual(@as(usize, 3), child.known.len);
+    try std.testing.expectEqual(@as(usize, 4), child.known.len);
 
     const under_value = unknownPart("fast_mode.on").?;
     try std.testing.expectEqualStrings("on", under_value.name);

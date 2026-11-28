@@ -422,6 +422,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_fast = commandHandleFast,
                 .handle_ultrafast = commandHandleUltrafast,
                 .handle_statusline = commandHandleStatusline,
+                .handle_thinking = commandHandleThinking,
                 .rename_session = commandRenameSession,
                 .handle_notifications = commandHandleNotifications,
                 .handle_theme = commandHandleTheme,
@@ -1887,6 +1888,11 @@ pub fn Handlers(comptime App: type) type {
             try handleStatuslineCommand(app, rest);
         }
 
+        fn commandHandleThinking(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            try handleThinkingCommand(app, rest);
+        }
+
         fn commandHandleNotifications(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleNotificationsCommand(app, rest);
@@ -2200,6 +2206,7 @@ fn parseStatuslineItem(raw: []const u8) ?config_runtime.StatuslineItem {
 fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime.StatuslineItem {
     return switch (setting) {
         .statusline_context => .context,
+        .statusline_enabled => .enabled,
         .statusline_session => .session,
         .statusline_workspace => .workspace,
         else => null,
@@ -2210,6 +2217,7 @@ fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime
 fn statuslineSetting(item: config_runtime.StatuslineItem) settings_catalog.SettingId {
     return switch (item) {
         .context => .statusline_context,
+        .enabled => .statusline_enabled,
         .session => .statusline_session,
         .workspace => .statusline_workspace,
     };
@@ -2219,6 +2227,7 @@ fn statuslineItemEnabled(app: anytype, item: config_runtime.StatuslineItem) bool
     const App = @TypeOf(app.*);
     return switch (item) {
         .context => app.statusline_context,
+        .enabled => if (comptime @hasField(App, "statusline_enabled")) app.statusline_enabled else true,
         .session => app.statusline_session,
         .workspace => if (comptime @hasField(App, "workspace_identity"))
             app.workspace_identity.enabled
@@ -2232,6 +2241,9 @@ fn assignStatuslineItem(app: anytype, item: config_runtime.StatuslineItem, enabl
     const current = statuslineItemEnabled(app, item);
     switch (item) {
         .context => app.statusline_context = enabled,
+        .enabled => if (comptime @hasField(App, "statusline_enabled")) {
+            app.statusline_enabled = enabled;
+        },
         .session => app.statusline_session = enabled,
         .workspace => if (comptime @hasField(App, "workspace_identity")) {
             app.workspace_identity.enabled = enabled;
@@ -2283,15 +2295,39 @@ fn applyStatuslineItemNow(app: anytype, item: config_runtime.StatuslineItem, ena
 }
 
 fn handleStatuslineCommand(app: anytype, rest: []const u8) !void {
-    const item = parseStatuslineItem(rest) orelse {
+    const trimmed = std.mem.trim(u8, rest, " \t");
+    if (std.ascii.eqlIgnoreCase(trimmed, "on") or std.ascii.eqlIgnoreCase(trimmed, "off")) {
+        try applyStatuslineItem(app, .enabled, std.ascii.eqlIgnoreCase(trimmed, "on"), .announce);
+        return;
+    }
+    const item = parseStatuslineItem(trimmed) orelse {
         try app.writeDomainNotice(.{
             .topic = "",
             .tone = .@"error",
-            .body = "usage: /statusline [context|session|workspace]",
+            .body = "usage: /statusline [on|off|context|session|workspace]",
         }, true);
         return;
     };
     try applyStatuslineItem(app, item, !statuslineItemEnabled(app, item), .announce);
+}
+
+fn handleThinkingCommand(app: anytype, rest: []const u8) !void {
+    const trimmed = std.mem.trim(u8, rest, " \t");
+    const enabled = if (std.ascii.eqlIgnoreCase(trimmed, "on"))
+        true
+    else if (std.ascii.eqlIgnoreCase(trimmed, "off"))
+        false
+    else if (trimmed.len == 0)
+        !(if (comptime @hasField(@TypeOf(app.*), "show_thinking")) app.show_thinking else false)
+    else {
+        try app.writeDomainNotice(.{
+            .topic = "",
+            .tone = .@"error",
+            .body = "usage: /thinking [on|off]",
+        }, true);
+        return;
+    };
+    try applySettingsCatalogChange(app, .{ .setting = .show_thinking, .value = if (enabled) "on" else "off" });
 }
 
 const SoundLevel = enum {
@@ -2536,7 +2572,9 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     }
     snapshot.message_background = ui_render.messageBackgroundEnabled();
     if (comptime @hasField(App, "statusline_context")) snapshot.statusline_context = app.statusline_context;
+    if (comptime @hasField(App, "statusline_enabled")) snapshot.statusline_enabled = app.statusline_enabled;
     if (comptime @hasField(App, "statusline_session")) snapshot.statusline_session = app.statusline_session;
+    if (comptime @hasField(App, "show_thinking")) snapshot.show_thinking = app.show_thinking;
     if (comptime @hasField(App, "session_title_generation")) snapshot.session_titles = app.session_title_generation;
     if (comptime @hasField(App, "rex_session_rename_enabled")) snapshot.rex_session_rename = app.rex_session_rename_enabled;
     if (comptime @hasField(App, "workspace_identity")) snapshot.statusline_workspace = app.workspace_identity.enabled;
@@ -2554,7 +2592,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
 
 pub fn applySettingsCatalogMenuChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
-        .statusline_context, .statusline_session, .statusline_workspace => {
+        .statusline_context, .statusline_enabled, .statusline_session, .statusline_workspace => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             try applyStatuslineItem(
                 app,
@@ -2603,12 +2641,26 @@ test "the /settings effort notice draws escapes in the model id as text" {
 pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
         .model => unreachable,
-        .statusline_context, .statusline_session, .statusline_workspace => {
+        .statusline_context, .statusline_enabled, .statusline_session, .statusline_workspace => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             const item = statuslineItemForSetting(change.setting).?;
             if (enabled != statuslineItemEnabled(app, item)) {
                 try applyStatuslineItem(app, item, enabled, .announce);
             }
+        },
+        .show_thinking => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            const runtime_changed = if (comptime @hasField(@TypeOf(app.*), "show_thinking"))
+                enabled != app.show_thinking
+            else
+                false;
+            if (comptime @hasField(@TypeOf(app.*), "show_thinking")) app.show_thinking = enabled;
+            try persistUserPreferences(
+                app,
+                "show thinking",
+                .{ .show_thinking = enabled },
+                runtime_changed,
+            );
         },
         .collapse_tool_calls => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
@@ -2672,6 +2724,15 @@ fn applyRexSessionRenameNow(app: anytype, enabled: bool) !void {
         if (runtime_changed) app.rex_session_rename_enabled = enabled;
     }
     try persistUserPreferences(app, "Rex session names", .{ .rex_session_rename = enabled }, runtime_changed);
+}
+
+fn applyShowThinkingNow(app: anytype, enabled: bool) !void {
+    const runtime_changed = if (comptime @hasField(@TypeOf(app.*), "show_thinking"))
+        enabled != app.show_thinking
+    else
+        false;
+    if (comptime @hasField(@TypeOf(app.*), "show_thinking")) app.show_thinking = enabled;
+    try persistUserPreferences(app, "show thinking", .{ .show_thinking = enabled }, runtime_changed);
 }
 
 fn onOffValue(value: []const u8) !bool {
@@ -2769,12 +2830,13 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
 /// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
 fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
     switch (change.setting) {
-        .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
+        .statusline_context, .statusline_enabled, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
             app,
             statuslineItemForSetting(change.setting).?,
             try onOffValue(change.value),
             if (change.feedback == .silent) .silent else .announce,
         ),
+        .show_thinking => try applyShowThinkingNow(app, try onOffValue(change.value)),
         .sound_level => try applySoundLevelNow(app, parseSoundLevel(change.value) orelse return error.InvalidSettingsCatalogValue),
         .collapse_tool_calls => try applyCollapseToolCallsNow(app, try onOffValue(change.value)),
         .message_background => try applyMessageBackgroundNow(app, try onOffValue(change.value)),

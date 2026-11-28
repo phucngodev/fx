@@ -437,6 +437,67 @@ pub fn encodeTerminalSafeInline(
     return encodeTerminalSafe(alloc, flattened.items, max_encoded_bytes);
 }
 
+/// `raw` as a `{f}` format argument for display that keeps line breaks but
+/// still escapes every other control byte and invalid UTF-8. Model thinking
+/// text uses this so natural paragraphs are readable on screen.
+pub fn terminalSafeMultiline(raw: []const u8) TerminalSafeMultiline {
+    return .{ .raw = raw };
+}
+
+const TerminalSafeMultiline = struct {
+    raw: []const u8,
+
+    pub fn format(self: TerminalSafeMultiline, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var index: usize = 0;
+        while (index < self.raw.len) {
+            if (self.raw[index] == '\n') {
+                try writer.writeByte('\n');
+                index += 1;
+                continue;
+            }
+            var token_buf: [12]u8 = undefined;
+            const token = terminalSafeToken(self.raw, index, &token_buf);
+            try writer.writeAll(token.bytes);
+            index += token.source_len;
+        }
+    }
+};
+
+test "terminalSafeMultiline keeps line breaks and escapes other controls" {
+    const alloc = std.testing.allocator;
+    const formatted = try alloc.print("{f}", .{terminalSafeMultiline("one\ntwo\tthree\x1b[2J")});
+    defer alloc.free(formatted);
+    try std.testing.expectEqualStrings("one\ntwo\\x09three\\x1b[2J", formatted);
+}
+
+/// Bytes of `raw` that form whole UTF-8 sequences. A trailing partial
+/// sequence is held back so a character split across stream chunks still
+/// renders as one glyph.
+pub fn completeUtf8Prefix(raw: []const u8) usize {
+    var index: usize = 0;
+    while (index < raw.len) {
+        const byte = raw[index];
+        if (byte < 0x80) {
+            index += 1;
+            continue;
+        }
+        const length = std.unicode.utf8ByteSequenceLength(byte) catch {
+            index += 1;
+            continue;
+        };
+        if (index + length > raw.len) break;
+        index += length;
+    }
+    return index;
+}
+
+test "completeUtf8Prefix holds back a split sequence" {
+    const two_bytes = [_]u8{ 'a', 0xc3 };
+    try std.testing.expectEqual(@as(usize, 1), completeUtf8Prefix(&two_bytes));
+    const whole = "caf\xc3\xa9";
+    try std.testing.expectEqual(whole.len, completeUtf8Prefix(whole));
+}
+
 /// `raw` as a `{f}` format argument, written with the visible escapes
 /// `encodeTerminalSafe` uses, without allocating or shortening it. Messages
 /// use it to quote a word from the command line, the environment, or a file,

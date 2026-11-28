@@ -26,8 +26,10 @@ pub const category_count = @typeInfo(Category).@"enum".field_names.len;
 
 pub const SettingId = enum {
     statusline_context,
+    statusline_enabled,
     statusline_session,
     statusline_workspace,
+    show_thinking,
     slash_menu_categories,
     collapse_tool_calls,
     message_background,
@@ -62,8 +64,10 @@ pub const Snapshot = struct {
     supports_ultrafast_mode: bool = false,
     permission_mode: []const u8 = "ask",
     statusline_context: bool = false,
+    statusline_enabled: bool = true,
     statusline_session: bool = false,
     statusline_workspace: bool = false,
+    show_thinking: bool = false,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     message_background: bool = false,
@@ -80,8 +84,10 @@ pub const Snapshot = struct {
             .ultrafast_mode => onOff(self.ultrafast_mode),
             .permission_mode => if (std.mem.eql(u8, self.permission_mode, "yolo")) "full access" else self.permission_mode,
             .statusline_context => onOff(self.statusline_context),
+            .statusline_enabled => onOff(self.statusline_enabled),
             .statusline_session => onOff(self.statusline_session),
             .statusline_workspace => onOff(self.statusline_workspace),
+            .show_thinking => onOff(self.show_thinking),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
             .message_background => onOff(self.message_background),
@@ -138,6 +144,11 @@ const statusline_choices = [_]StatuslineChoice{
         .label = "Workspace",
         .description = "Show the workspace path and Git branch",
         .setting = .statusline_workspace,
+    },
+    .{
+        .label = "All",
+        .description = "Show the whole status line",
+        .setting = .statusline_enabled,
     },
 };
 
@@ -256,9 +267,11 @@ const specs = [_]Spec{
     .{ .id = .statusline_context, .category = .interface, .label = "Status line context", .description = "Show context usage in the status line" },
     .{ .id = .statusline_session, .category = .interface, .label = "Status line session", .description = "Show the session title in the status line" },
     .{ .id = .statusline_workspace, .category = .interface, .label = "Status line workspace", .description = "Show the workspace path and Git branch in the status line" },
+    .{ .id = .statusline_enabled, .category = .interface, .label = "Status line", .description = "Show the whole status line" },
     .{ .id = .slash_menu_categories, .category = .interface, .label = "Slash menu categories", .description = "Show categories and skill sources in slash-command results" },
     .{ .id = .collapse_tool_calls, .category = .interface, .label = "Collapse tool calls", .description = "Show only a summary for each group of tool calls" },
     .{ .id = .message_background, .category = .interface, .label = "Message background", .description = "Fill the background behind your sent messages" },
+    .{ .id = .show_thinking, .category = .interface, .label = "Show thinking", .description = "Stream the model's raw thinking text" },
     .{ .id = .model, .category = .agent, .label = "Model", .description = "Choose the model used for new turns" },
     .{ .id = .effort, .category = .agent, .label = "Reasoning effort", .description = "Control how much reasoning the model applies" },
     .{ .id = .fast_mode, .category = .agent, .label = "Fast mode", .description = "Use faster inference when the model supports it" },
@@ -347,8 +360,10 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .fast_mode,
         .ultrafast_mode,
         .statusline_context,
+        .statusline_enabled,
         .statusline_session,
         .statusline_workspace,
+        .show_thinking,
         .slash_menu_categories,
         .collapse_tool_calls,
         .message_background,
@@ -407,8 +422,8 @@ test "settings catalog projects grouped searchable preferences" {
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 15), filteredCount(snapshot, .all, ""));
-    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .interface, ""));
+    try std.testing.expectEqual(@as(usize, 17), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 8), filteredCount(snapshot, .interface, ""));
     try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
     try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));

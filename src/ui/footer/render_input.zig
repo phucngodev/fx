@@ -550,6 +550,8 @@ pub const RenderContext = struct {
     /// never shows beside one.
     wait_card: ?*const wait_card.WaitCardPrompt = null,
     statusline: ui_render.StatuslineItems = .{},
+    /// Whether the model and session status hint is drawn at all.
+    statusline_enabled: bool = true,
     activity: ActivityProjection = .none,
     transcript_depth: transcript_presentation.Depth = .inline_mode,
     input: *const InputRuntime,

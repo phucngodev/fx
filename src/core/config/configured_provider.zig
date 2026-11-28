@@ -35,7 +35,7 @@ pub const ParseError = Allocator.Error || error{
     ReservedProviderId,
     InvalidProtocol,
     InvalidBaseUrl,
-    InsecureBaseUrl,
+    UnsupportedBaseUrlScheme,
     InvalidAuth,
     InvalidEnvironmentName,
     InvalidToolChoiceMode,
@@ -327,7 +327,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.InvalidObject => "this must be a JSON object",
         error.InvalidProtocol => "the protocol is openai-chat-completions, openai-responses, or anthropic-messages",
         error.InvalidBaseUrl => "base_url is an http or https URL with no user, query, or fragment",
-        error.InsecureBaseUrl => "base_url uses https, or http only for localhost, 127.0.0.1, or [::1]",
+        error.UnsupportedBaseUrlScheme => "base_url must start with http:// or https://",
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]} where program is a bare name or an absolute path",
         error.InvalidEnvironmentName => "a variable's name uses letters, digits, and _, and does not start with a digit",
         error.InvalidProviderId => "a connection's name starts with a letter and uses letters, digits, _, and -",
@@ -911,9 +911,10 @@ fn validate_url(url: []const u8) ParseError![]const u8 {
             for (label) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-') return error.InvalidBaseUrl;
         }
     }
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
-        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InsecureBaseUrl;
-        if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "[::1]") and !std.ascii.eqlIgnoreCase(host, "localhost")) return error.InsecureBaseUrl;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") and
+        !std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+    {
+        return error.UnsupportedBaseUrlScheme;
     }
     // Preserve encoded path bytes but reject malformed escapes and encoded
     // controls so later HTTP construction cannot reinterpret unsafe bytes.
@@ -999,6 +1000,10 @@ test "configured provider URL policy and prefix normalization" {
         .{ "http://localhost", "http://localhost" },
         .{ "http://127.0.0.1:80/v1", "http://127.0.0.1:80/v1" },
         .{ "http://[::1]:65535/v1", "http://[::1]:65535/v1" },
+        .{ "http://example.com", "http://example.com" },
+        .{ "http://example.com/api/v1/", "http://example.com/api/v1" },
+        .{ "HTTP://Example.com/API/V1", "HTTP://Example.com/API/V1" },
+        .{ "http://[2001:db8::1]/v1", "http://[2001:db8::1]/v1" },
         .{ "HTTPS://Example.com/API/V1", "HTTPS://Example.com/API/V1" },
         .{ "https://[2001:db8::1]/v1", "https://[2001:db8::1]/v1" },
     };
@@ -1011,8 +1016,8 @@ test "configured provider URL policy and prefix normalization" {
         "https://bad_host",
     };
     for (invalid) |url| try std.testing.expectError(error.InvalidBaseUrl, validate_url(url));
-    const insecure = [_][]const u8{ "http://example.com", "ftp://example.com", "http://127.0.0.2", "http://127.1", "http://2130706433", "http://localhost.evil", "http://[::ffff:127.0.0.1]", "http://[0:0:0:0:0:0:0:1]" };
-    for (insecure) |url| try std.testing.expectError(error.InsecureBaseUrl, validate_url(url));
+    const unsupported_scheme = [_][]const u8{ "ftp://example.com", "ws://example.com" };
+    for (unsupported_scheme) |url| try std.testing.expectError(error.UnsupportedBaseUrlScheme, validate_url(url));
 }
 
 test "configured provider binding identity separates name endpoint and auth slot" {

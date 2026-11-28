@@ -609,6 +609,7 @@ test {
     _ = @import("core/tooling/shell_result_notice.zig");
     _ = @import("core/tooling/tool_admission.zig");
     _ = @import("core/tooling/tool_args.zig");
+    _ = @import("core/tooling/tool_argument_repair.zig");
     _ = @import("core/tooling/tool_content.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");

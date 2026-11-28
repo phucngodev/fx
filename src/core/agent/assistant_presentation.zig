@@ -33,6 +33,9 @@ pub const MarkdownCompletions = payload.MarkdownCompletions;
 /// Allocator-owned assistant output queued for root or child presentation.
 pub const Event = union(enum) {
     text: []u8,
+    /// Raw reasoning text the model streamed. Display-only: it never joins
+    /// the retained assistant answer or the messages sent to the provider.
+    thinking: []u8,
     table: TablePayload,
     code_block: CodeBlockPayload,
     thematic_rule,
@@ -54,6 +57,7 @@ pub const Event = union(enum) {
     pub fn clone(self: Event, alloc: Allocator) Allocator.Error!Event {
         return switch (self) {
             .text => |text| .{ .text = try alloc.dupe(u8, text) },
+            .thinking => |text| .{ .thinking = try alloc.dupe(u8, text) },
             .table => |table| .{ .table = try table.clone(alloc) },
             .code_block => |block| .{ .code_block = try block.clone(alloc) },
             .thematic_rule => .thematic_rule,
@@ -67,13 +71,14 @@ pub const Event = union(enum) {
     pub fn requiresTextDrain(self: Event) bool {
         return switch (self) {
             .text, .attempt_restart, .assistant_tail => false,
-            .table, .code_block, .thematic_rule, .attempt_start, .operational_text_shown => true,
+            .thinking, .table, .code_block, .thematic_rule, .attempt_start, .operational_text_shown => true,
         };
     }
 
     pub fn retainedByteCount(self: Event) usize {
         return switch (self) {
             .text => |text| text.len,
+            .thinking => |text| text.len,
             .table => |table| blk: {
                 var total: usize = table.alignments.len;
                 for (table.rows) |row| {
@@ -96,6 +101,7 @@ pub const Event = union(enum) {
     pub fn deinit(self: *Event, alloc: Allocator) void {
         switch (self.*) {
             .text => |text| alloc.free(text),
+            .thinking => |text| alloc.free(text),
             .table => |*table| table.deinit(alloc),
             .code_block => |*block| block.deinit(alloc),
             .thematic_rule, .attempt_start, .operational_text_shown => {},
@@ -131,6 +137,16 @@ pub const writeTableHeaderCell = block_render.writeTableHeaderCell;
 
 pub fn parseTablePayload(alloc: Allocator, buf: []const u8) !payload.TablePayload {
     return block_render.parseTablePayload(alloc, buf, &link_id_counter);
+}
+
+test "thinking presentation event clones its raw text" {
+    const alloc = std.testing.allocator;
+    const source = "consider the options";
+    var cloned = try (Event{ .thinking = @constCast(source) }).clone(alloc);
+    defer cloned.deinit(alloc);
+    try std.testing.expectEqualStrings(source, cloned.thinking);
+    try std.testing.expect(cloned.requiresTextDrain());
+    try std.testing.expectEqual(source.len, cloned.retainedByteCount());
 }
 
 test "assistant presentation event clone owns nested payloads" {
@@ -4834,6 +4850,7 @@ fn displayOf(alloc: Allocator, events: []const Event) ![]u8 {
 fn appendEventDisplay(alloc: Allocator, event: Event, out: *std.ArrayList(u8)) !void {
     switch (event) {
         .text => |text| try out.appendSlice(alloc, text),
+        .thinking => |text| try out.appendSlice(alloc, text),
         .attempt_restart => |text| try out.appendSlice(alloc, text),
         .table => |table| try renderTablePayload(alloc, table, out),
         .code_block => |block| try renderCodeBlockPayload(alloc, block, out),

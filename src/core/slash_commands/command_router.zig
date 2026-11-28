@@ -45,6 +45,7 @@ pub const ParsedCommand = union(enum) {
     fast: []const u8,
     ultrafast: []const u8,
     statusline: []const u8,
+    thinking: []const u8,
     notifications: []const u8,
     theme: []const u8,
     workspace: []const u8,
@@ -156,6 +157,7 @@ pub const CommandHandlers = struct {
     handle_fast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_ultrafast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_statusline: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_thinking: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     rename_session: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_notifications: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_theme: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -219,19 +221,23 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .fast => .{ .fast = payload },
         .ultrafast => .{ .ultrafast = payload },
         .statusline => .{ .statusline = payload },
+        .thinking => .{ .thinking = payload },
         .notifications => .{ .notifications = payload },
         .theme => .{ .theme = payload },
         .workspace => .{ .workspace = payload },
         .shell => .{ .shell = payload },
         .sandbox => .{ .sandbox = payload },
         .version => .version,
+        // A user command is expanded before dispatch; if it still reaches
+        // the router, the unknown-command notice is the safe fallback.
+        .custom_command => .unknown,
     };
 }
 
 pub fn parse(registry: SlashRegistry, cmd: []const u8) ParsedCommand {
-    for (registry.commands) |spec| {
+    for (registry.commands) |*spec| {
         if (spec.accepts_payload) {
-            if (command_specs.matchedSlashPrefix(registry, cmd, spec.kind)) |prefix| {
+            if (command_specs.matchedSlashSpecPrefix(registry, cmd, spec)) |prefix| {
                 return parsedCommand(spec.kind, command_payload(spec.kind, cmd, prefix));
             }
         } else if (command_specs.matchesSlashExact(registry, cmd, spec.kind)) {
@@ -290,6 +296,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .fast => |rest| try handlers.handle_fast(handlers.ctx, rest),
         .ultrafast => |rest| try handlers.handle_ultrafast(handlers.ctx, rest),
         .statusline => |rest| try handlers.handle_statusline(handlers.ctx, rest),
+        .thinking => |rest| try handlers.handle_thinking(handlers.ctx, rest),
         .notifications => |rest| try handlers.handle_notifications(handlers.ctx, rest),
         .theme => |rest| try handlers.handle_theme(handlers.ctx, rest),
         .workspace => |rest| try handlers.handle_workspace(handlers.ctx, rest),
@@ -680,6 +687,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .handle_fast = unexpectedPayload,
         .handle_ultrafast = unexpectedPayload,
         .handle_statusline = unexpectedPayload,
+        .handle_thinking = unexpectedPayload,
         .rename_session = unexpectedPayload,
         .handle_notifications = unexpectedPayload,
         .handle_theme = unexpectedPayload,

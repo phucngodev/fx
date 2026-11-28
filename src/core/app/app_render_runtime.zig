@@ -1130,6 +1130,7 @@ pub fn Runtime(comptime App: type) type {
                 .question = shownQuestion(app, agent),
                 .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
+                .statusline_enabled = if (comptime @hasField(App, "statusline_enabled")) app.statusline_enabled else true,
                 .activity = activityProjection(app),
                 .input = &app.input_runtime,
             };

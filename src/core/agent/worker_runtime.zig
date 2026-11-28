@@ -176,6 +176,8 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "prompt_history_store_allowed", .reason = "a terminal preference" },
     .{ .field = "config_diagnostics", .reason = "a settings load report" },
     .{ .field = "statusline_context", .reason = "a terminal preference" },
+    .{ .field = "statusline_enabled", .reason = "a terminal preference" },
+    .{ .field = "show_thinking", .reason = "a terminal preference" },
     .{ .field = "statusline_session", .reason = "a terminal preference" },
     .{ .field = "statusline_workspace", .reason = "a terminal preference" },
     .{ .field = "session_title_generation", .reason = "a host service that titles a session" },

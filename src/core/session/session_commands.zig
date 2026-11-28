@@ -202,15 +202,18 @@ fn appendShadowedUserSources(
     try appendShadowedUserSource(writer, "fast_mode", patch.fast_mode != null, sources.fast_mode, &wrote_header);
     try appendShadowedUserSource(writer, "ultrafast_mode", patch.ultrafast_mode != null, sources.ultrafast_mode, &wrote_header);
     try appendShadowedUserSource(writer, "prompt_history", patch.prompt_history_enabled != null, sources.prompt_history_enabled, &wrote_header);
+    try appendShadowedUserSource(writer, "show_thinking", patch.show_thinking != null, sources.show_thinking, &wrote_header);
     if (patch.statusline_item) |item| {
         const source: ?config_runtime.ConfigSource = switch (item.item) {
             .context => sources.statusline_context,
+            .enabled => sources.statusline_enabled,
             .session => sources.statusline_session,
             .workspace => null,
         };
         if (source) |resolved| {
             const field = switch (item.item) {
                 .context => "statusLine.context",
+                .enabled => "statusLine.enabled",
                 .session => "statusLine.session",
                 .workspace => unreachable,
             };

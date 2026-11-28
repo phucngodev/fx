@@ -197,6 +197,17 @@ pub fn emptyLengthRetryOutputTokens(capabilities: Capabilities) ?u32 {
     return if (bounded == 0) null else bounded;
 }
 
+test "reasoning for display uses the first declared level only when none was chosen" {
+    var capabilities: Capabilities = .{ .supports_reasoning = true };
+    try std.testing.expect(reasoningForDisplay(capabilities, .auto, null) == null);
+
+    capabilities.reasoning_efforts = .fromSlice(&.{ types.ReasoningEffort.literal("none"), types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
+    const chosen = reasoningForDisplay(capabilities, .auto, null).?;
+    try std.testing.expect(chosen.eql(types.ReasoningEffort.literal("low")));
+    try std.testing.expect(reasoningForDisplay(capabilities, .auto, types.ReasoningEffort.literal("high")) == null);
+    try std.testing.expect(reasoningForDisplay(capabilities, types.ReasoningEffort.literal("high"), null) == null);
+}
+
 test "empty length retry limit stays inside a known context window" {
     try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{}));
     try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
@@ -310,6 +321,24 @@ test "request output limit bounds full-window catalog limits" {
     for (cases) |case| {
         try std.testing.expectEqual(case.expected, requestOutputTokens(case.capabilities));
     }
+}
+
+/// A level to request when a host wants raw thinking text but the person left
+/// effort on auto/default. Only levels the model declares can be sent; an
+/// already chosen level is left alone.
+pub fn reasoningForDisplay(
+    capabilities: Capabilities,
+    chosen_effort: types.ReasoningEffort,
+    requested: ?types.ReasoningEffort,
+) ?types.ReasoningEffort {
+    if (!chosen_effort.isDefault() or requested != null) return null;
+    for (capabilities.reasoning_efforts.slice()) |level| {
+        if (level.isDefault()) continue;
+        const label = level.label();
+        if (std.ascii.eqlIgnoreCase(label, "none") or std.ascii.eqlIgnoreCase(label, "off")) continue;
+        if (reasoningEffortSupported(capabilities, level)) return level;
+    }
+    return null;
 }
 
 pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.ReasoningEffort) bool {

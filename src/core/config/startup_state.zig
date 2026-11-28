@@ -84,8 +84,10 @@ pub const StartupState = struct {
     review_model: []u8 = &.{},
     first_call_tool_choice: types.ToolChoice = .auto,
     statusline_context: bool = false,
+    statusline_enabled: bool = true,
     statusline_session: bool = false,
     statusline_workspace: bool = false,
+    show_thinking: bool = false,
     session_title_generation: bool = true,
     /// Resolved `cache_warming` preference.
     cache_warming: bool = true,
@@ -790,8 +792,10 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
         state.provider_order = owned_order;
     }
     state.statusline_context = settings.statusline_context orelse false;
+    state.statusline_enabled = settings.statusline_enabled orelse true;
     state.statusline_session = settings.statusline_session orelse false;
     state.statusline_workspace = settings.statusline_workspace orelse false;
+    state.show_thinking = settings.show_thinking orelse false;
     state.session_title_generation = settings.session_titles orelse true;
     state.cache_warming = settings.cache_warming orelse true;
     state.rex_session_rename = settings.rex_session_rename orelse true;

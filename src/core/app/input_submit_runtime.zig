@@ -16,6 +16,7 @@ const compaction_activity = @import("../output/compaction_activity.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
+const user_commands = @import("../user_commands/user_commands.zig");
 
 const submission_state = @import("../session/submission_state.zig");
 pub const PendingPhase = submission_state.PendingPhase;
@@ -688,6 +689,10 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         pub fn submit(app: *App, max_prompt_history: usize) !void {
+            return submitDepth(app, max_prompt_history, 0);
+        }
+
+        fn submitDepth(app: *App, max_prompt_history: usize, user_command_depth: u8) !void {
             // A pending upgrade restart never holds a prompt: it goes out at
             // once, and the restart waits for the next idle moment. Only in
             // the moment after the held turns were let go for the relaunch
@@ -793,6 +798,24 @@ pub fn SubmitRuntime(comptime App: type) type {
             defer if (expanded.owned) app.alloc.free(expanded.text);
 
             const left_trimmed = std.mem.trimStart(u8, expanded.text, " \t\r\n");
+            if (comptime @hasField(App, "user_commands")) {
+                if (user_command_depth < 4) {
+                    if (app.user_commands.resolve(left_trimmed)) |match| {
+                        const expanded_prompt = user_commands.expand(app.alloc, match.command, match.arguments) catch |err| {
+                            debug_trace.logf("commands", "expand failed err={s}", .{@errorName(err)});
+                            try app.writeDomainNotice(.{
+                                .topic = "commands",
+                                .tone = .@"error",
+                                .body = "The saved command could not be expanded.",
+                            }, true);
+                            return;
+                        };
+                        defer app.alloc.free(expanded_prompt);
+                        try app.input_runtime.textReplacementState().replace(app.alloc, expanded_prompt);
+                        return submitDepth(app, max_prompt_history, user_command_depth + 1);
+                    }
+                }
+            }
             const resolved_slash_submission = resolvedSlashSubmission(app, agents.screenAgentOf(app), left_trimmed);
             if (knownSlashCommand(app, resolved_slash_submission)) |command| {
                 if (try refuseSessionCommandOnSubagentScreen(app, command)) return;

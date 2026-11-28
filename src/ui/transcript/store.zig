@@ -2937,6 +2937,7 @@ pub fn tailEntriesFromEvents(alloc: Allocator, events: []const assistant_present
             try entries.append(alloc, .{ .assistant_code_block = .{ .id = tail_entry_id, .block = owned } });
         },
         .thematic_rule => try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = tail_entry_id } }),
+        .thinking => {},
         .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
     };
     return entries.toOwnedSlice(alloc);
@@ -3203,7 +3204,7 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
     if (replaceableEntryId(next) == entry.id()) return false;
     return switch (entry) {
         .raw_bytes => |raw| !raw.inline_hidden and !raw.lifecycle_pinned and switch (raw.class) {
-            .tool_status, .command_output, .subagent_status, .welcome => false,
+            .tool_status, .command_output, .subagent_status, .welcome, .thinking => false,
             .turn_summary, .diff_block, .question_resolution, .turn_cancellation, .unknown_raw => true,
         },
         .semantic_notice => |notice| !notice.inline_hidden and !notice.pending_replacement,
@@ -3449,7 +3450,7 @@ fn themeOwnsRawEntry(class: RawEntryClass) bool {
         .turn_cancellation,
         .subagent_status,
         => true,
-        .command_output, .unknown_raw => false,
+        .command_output, .thinking, .unknown_raw => false,
     };
 }
 

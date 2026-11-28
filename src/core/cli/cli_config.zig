@@ -146,11 +146,13 @@ const Writable = enum {
     sandbox_project,
     sandbox_team,
     session_titles,
+    show_thinking,
     slash_menu_categories,
     @"sound.attention_required",
     @"sound.max",
     @"sound.turn_end",
     @"status_line.context",
+    @"status_line.enabled",
     @"status_line.session",
     @"status_line.workspace",
     theme,
@@ -263,11 +265,13 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .rex_resume_rule => patch.rex_resume_rule = enabled,
         .rex_session_rename => patch.rex_session_rename = enabled,
         .session_titles => patch.session_titles = enabled,
+        .show_thinking => patch.show_thinking = enabled,
         .slash_menu_categories => patch.slash_menu_categories = enabled,
         .@"sound.attention_required" => patch.notification_attention_required = enabled,
         .@"sound.max" => patch.notification_max = enabled,
         .@"sound.turn_end" => patch.notification_turn_end = enabled,
         .@"status_line.context" => patch.statusline_item = .{ .item = .context, .enabled = enabled },
+        .@"status_line.enabled" => patch.statusline_item = .{ .item = .enabled, .enabled = enabled },
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
@@ -666,18 +670,19 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
-    "collapse_tool_calls",            "context",                "effort",
-    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
-    "permission_mode",                "prompt_history.enabled", "provider",
-    "provider_order",                 "provider_strict",        "review_model",
-    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
-    "sandbox_team",                   "session_titles",         "slash_menu_categories",
-    "sound.attention_required",       "sound.max",              "sound.turn_end",
-    "status_line.context",            "status_line.session",    "status_line.workspace",
-    "theme",                          "ultrafast_mode",         "update_channel",
+    "auto_compact_percent",           "auto_upgrade",             "cache_warming",
+    "collapse_tool_calls",            "context",                  "effort",
+    "experimental.hooks",             "experimental.monitor",     "experimental.sandbox_execution",
+    "experimental.workspace_capture", "fast_mode",                "first_call_tool_choice",
+    "max_agent_steps",                "max_tool_result_bytes",    "message_background",
+    "permission_mode",                "prompt_history.enabled",   "provider",
+    "provider_order",                 "provider_strict",          "review_model",
+    "rex_resume_rule",                "rex_session_rename",       "sandbox_project",
+    "sandbox_team",                   "session_titles",           "show_thinking",
+    "slash_menu_categories",          "sound.attention_required", "sound.max",
+    "sound.turn_end",                 "status_line.context",      "status_line.enabled",
+    "status_line.session",            "status_line.workspace",    "theme",
+    "ultrafast_mode",                 "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -730,6 +735,7 @@ pub fn effectiveValue(
     if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
     if (eql(u8, key, settings_keys.sandbox_team_key)) return if (state.sandbox_team.len == 0) .none else string(state.sandbox_team);
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
+    if (eql(u8, key, "show_thinking")) return boolean(state.show_thinking);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
     if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
     if (eql(u8, key, "message_background")) return boolean(state.message_background);
@@ -738,6 +744,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "sound.max")) return boolean(state.notification_max);
     if (eql(u8, key, "sound.turn_end")) return boolean(state.notification_turn_end);
     if (eql(u8, key, "status_line.context")) return boolean(state.statusline_context);
+    if (eql(u8, key, "status_line.enabled")) return boolean(state.statusline_enabled);
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
     if (eql(u8, key, "theme")) {
@@ -1129,7 +1136,7 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
 
 test "a group's hint names every key fx config sets in it" {
     try std.testing.expectEqualStrings("set experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
-    try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
+    try std.testing.expectEqualStrings("set status_line.context, status_line.enabled, status_line.session, or status_line.workspace", ownerHint("status_line"));
     try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
     try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
     // A key under a group that fx config doesn't set keeps the general hint.

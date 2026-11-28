@@ -641,7 +641,9 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.yolo_acknowledged = startup.yolo_acknowledged;
             app_permission_runtime.Runtime(App).initializeYoloWarning(app);
             app.statusline_context = startup.statusline_context;
+            if (comptime @hasField(App, "statusline_enabled")) app.statusline_enabled = startup.statusline_enabled;
             app.statusline_session = startup.statusline_session;
+            if (comptime @hasField(App, "show_thinking")) app.show_thinking = startup.show_thinking;
             if (comptime @hasField(App, "session_title_generation")) {
                 app.session_title_generation = startup.session_title_generation;
                 if (comptime @hasField(App, "cache_warming")) app.cache_warming = startup.cache_warming;
@@ -916,7 +918,9 @@ const TestApp = struct {
     token_pass_check: token_pass_check.State = .{},
     permission_state: app_permission_runtime.State = .{},
     statusline_context: bool = false,
+    statusline_enabled: bool = true,
     statusline_session: bool = false,
+    show_thinking: bool = false,
     workspace_identity: statusline_identity.Runtime = .{},
     requested_resume: ?u8 = null,
     skills: skill_runtime.Runtime = .{},

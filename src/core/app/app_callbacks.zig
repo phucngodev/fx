@@ -335,6 +335,7 @@ pub fn Bindings(comptime App: type) type {
         pub fn agentRuntimeDeps(app: *App, agent: *AppAgent) agent_runtime.AgentRuntimeDeps {
             var deps: agent_runtime.AgentRuntimeDeps = .{
                 .ctx = @ptrCast(agent),
+                .request_reasoning = if (comptime @hasField(App, "show_thinking")) app.show_thinking else false,
                 .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
                     app.agentStreamProvider(agent)
                 else
@@ -431,6 +432,12 @@ pub fn Bindings(comptime App: type) type {
                 .propagate_grant = agentPropagateGrant,
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
+                // Capture the host preference once when the turn starts; the
+                // worker must not read a boolean the UI can change mid-turn.
+                .push_reasoning_delta = if (comptime @hasField(App, "show_thinking"))
+                    (if (app.show_thinking) agentPushReasoningDelta else null)
+                else
+                    null,
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
@@ -612,6 +619,7 @@ pub fn Bindings(comptime App: type) type {
                 .write_user_prompt = workerBridgeWriteUserPrompt,
                 .write_user_prompt_with_skill_bindings = workerBridgeWriteUserPromptWithSkillBindings,
                 .append_text = workerBridgeAppendText,
+                .append_thinking = workerBridgeAppendThinking,
                 .append_table = workerBridgeAppendTable,
                 .append_code_block = workerBridgeAppendCodeBlock,
                 .append_thematic_rule = workerBridgeAppendThematicRule,
@@ -1396,6 +1404,18 @@ pub fn Bindings(comptime App: type) type {
             }
         }
 
+        fn agentPushReasoningDelta(ctx: *anyopaque, delta: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (delta.len == 0) return;
+            const owned = try std.heap.c_allocator.dupe(u8, delta);
+            // pushEvent deep-copies the payload into the queue.
+            defer std.heap.c_allocator.free(owned);
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
+                .assistant_presentation = .{ .thinking = owned },
+            });
+        }
+
         fn agentPushTable(ctx: *anyopaque, table: assistant_presentation.TablePayload) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1687,6 +1707,14 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             try app.pacer.enqueue(app.alloc, text);
+        }
+
+        fn workerBridgeAppendThinking(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime @hasDecl(App, "writeThinkingText")) {
+                try app.writeThinkingText(text);
+            }
         }
 
         fn workerBridgeAppendTable(ctx: *anyopaque, table: assistant_presentation.TablePayload) !void {
@@ -1991,7 +2019,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
+                    .text, .thinking, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
                 },
                 else => {},
             }

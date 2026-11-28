@@ -10874,6 +10874,16 @@ fn processQueuedPromptLoop(
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
             var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, config.ultrafast_mode));
+            // Showing raw thinking needs the server to send it. When the
+            // person left effort on auto/default, ask for a reasoning level
+            // the model declares; their saved effort stays untouched.
+            var display_forced_reasoning = false;
+            if (deps.request_reasoning) {
+                if (model_capabilities.reasoningForDisplay(request_capabilities, step_effort, provider_opts.reasoning)) |level| {
+                    provider_opts.reasoning = level;
+                    display_forced_reasoning = true;
+                }
+            }
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
             // An effort the model does not list runs at the level it fits to
             // (`model_capabilities.effectiveEffort`), or names none when
@@ -11088,7 +11098,13 @@ fn processQueuedPromptLoop(
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
                         .retry_count = config.gateway_retry_count,
-                        .provider_options = request_data.provider_options,
+                        // A level chosen only to show thinking must not
+                        // change the compaction model's request.
+                        .provider_options = if (display_forced_reasoning) blk: {
+                            var options = request_data.provider_options;
+                            options.reasoning = null;
+                            break :blk options;
+                        } else request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
                         .capabilities_context = deps.ctx,
                         .capabilities_fn = deps.available_model_capabilities,

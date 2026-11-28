@@ -29,9 +29,17 @@ pub const ExitCause = enum {
     input_closed,
 };
 
-pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventLoopCallbacks) !?ExitCause {
+pub fn pump_ready_input(
+    terminal: anytype,
+    should_exit: *bool,
+    callbacks: EventLoopCallbacks,
+    handled_out: ?*bool,
+) !?ExitCause {
     var buf: [128]u8 = undefined;
     var handled_input = false;
+    defer {
+        if (handled_out) |out| out.* = handled_input;
+    }
 
     while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
         handled_input = true;
@@ -80,6 +88,14 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
     var buf: [128]u8 = undefined;
 
     while (!should_exit.*) {
+        // Ready input goes out before the fact collection, which can spend
+        // its whole drain budget on a streaming agent's backlog. The pump
+        // commits its own frame, so this tick is done once the keys are in.
+        var input_handled = false;
+        if (try pump_ready_input(terminal, should_exit, callbacks, &input_handled)) |exit_cause| return exit_cause;
+        if (should_exit.*) return .requested_exit;
+        if (input_handled) continue;
+
         try callbacks.collect_facts(callbacks.ctx);
         if (should_exit.*) return .requested_exit;
 
@@ -255,7 +271,7 @@ test "event loop commits once after every byte from the current read" {
     });
 
     try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
-    try std.testing.expectEqualStrings("tabc", trace.bytes[0..trace.len]);
+    try std.testing.expectEqualStrings("abc", trace.bytes[0..trace.len]);
 }
 
 test "event loop batches already readable input before committing a frame" {
@@ -274,7 +290,7 @@ test "event loop batches already readable input before committing a frame" {
     });
 
     try std.testing.expectEqual(ExitCause.requested_exit, exit_cause);
-    try std.testing.expectEqualStrings("tabdesc", trace.bytes[0..trace.len]);
+    try std.testing.expectEqualStrings("abdesc", trace.bytes[0..trace.len]);
 }
 
 test "cooperative input pump renders ready input without collecting facts" {
@@ -293,7 +309,7 @@ test "cooperative input pump renders ready input without collecting facts" {
         .handle_byte = handleEventLoopTestByte,
         .settle_delivery_epoch = settleEventLoopTestDeliveryEpoch,
         .commit_frame = commitEventLoopTestFrameWithoutExit,
-    });
+    }, null);
 
     try std.testing.expectEqual(@as(?ExitCause, null), exit_cause);
     try std.testing.expect(!should_exit);
@@ -321,7 +337,7 @@ test "cooperative input pump is idle when no input is ready" {
         .handle_byte = rejectUnexpectedEventLoopByte,
         .settle_delivery_epoch = rejectUnexpectedEventLoopCommit,
         .commit_frame = rejectUnexpectedEventLoopCommit,
-    });
+    }, null);
 
     try std.testing.expectEqual(@as(?ExitCause, null), exit_cause);
     try std.testing.expect(!should_exit);
@@ -355,12 +371,27 @@ test "event loop settles a facts-only delivery epoch before committing" {
 }
 
 test "event loop resolves a dynamic poll timeout" {
+    const Terminal = struct {
+        polls: *usize,
+        observed_timeout_ms: *i32,
+
+        fn pollInput(self: @This(), timeout_ms: i32) !shell_runtime.PollResult {
+            self.polls.* += 1;
+            if (timeout_ms != 0) self.observed_timeout_ms.* = timeout_ms;
+            return if (self.polls.* == 1) .{} else .{ .hung_up = true };
+        }
+
+        fn read(_: @This(), _: []u8) !usize {
+            return error.UnexpectedRead;
+        }
+    };
+
     var should_exit = false;
     var polls: usize = 0;
     var observed_timeout_ms: i32 = 0;
     var trace = EventLoopTestTrace{ .should_exit = &should_exit };
 
-    const exit_cause = try run(EventLoopTestTerminal{
+    const exit_cause = try run(Terminal{
         .polls = &polls,
         .observed_timeout_ms = &observed_timeout_ms,
     }, &should_exit, 8, .{
@@ -396,15 +427,29 @@ test "event loop dispatches probe-collected input before polled input" {
     });
 
     try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
-    try std.testing.expectEqualStrings("txabc", trace.bytes[0..trace.len]);
+    try std.testing.expectEqualStrings("xabc", trace.bytes[0..trace.len]);
 }
 
 test "event loop stops after fact collection requests exit" {
+    const Terminal = struct {
+        polls: *usize,
+
+        fn pollInput(self: @This(), timeout_ms: i32) !shell_runtime.PollResult {
+            try std.testing.expectEqual(@as(i32, 0), timeout_ms);
+            self.polls.* += 1;
+            return .{};
+        }
+
+        fn read(_: @This(), _: []u8) !usize {
+            return error.UnexpectedRead;
+        }
+    };
+
     var should_exit = false;
     var polls: usize = 0;
     var trace = EventLoopTestTrace{ .should_exit = &should_exit };
 
-    const exit_cause = try run(EventLoopTestTerminal{ .polls = &polls }, &should_exit, 8, .{
+    const exit_cause = try run(Terminal{ .polls = &polls }, &should_exit, 8, .{
         .ctx = &trace,
         .collect_facts = collectAndExitEventLoopTest,
         .next_collected_byte = noCollectedEventLoopByte,
@@ -414,7 +459,7 @@ test "event loop stops after fact collection requests exit" {
     });
 
     try std.testing.expectEqual(ExitCause.requested_exit, exit_cause);
-    try std.testing.expectEqual(@as(usize, 0), polls);
+    try std.testing.expectEqual(@as(usize, 1), polls);
     try std.testing.expectEqualStrings("t", trace.bytes[0..trace.len]);
 }
 
@@ -438,7 +483,7 @@ test "event loop skips frame commit after input requests exit" {
     );
 
     try std.testing.expectEqual(ExitCause.requested_exit, exit_cause);
-    try std.testing.expectEqualStrings("ta", trace.bytes[0..trace.len]);
+    try std.testing.expectEqualStrings("a", trace.bytes[0..trace.len]);
 }
 
 const EventLoopClosedTerminal = struct {
@@ -504,7 +549,7 @@ test "event loop treats a failed final commit after hangup as a clean close" {
 
     try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
     try std.testing.expect(!should_exit);
-    try std.testing.expectEqualStrings("tabc", trace.bytes[0..trace.len]);
+    try std.testing.expectEqualStrings("abc", trace.bytes[0..trace.len]);
 }
 
 test "event loop commits a frame before sustained readable input can starve it" {

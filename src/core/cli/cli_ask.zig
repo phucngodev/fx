@@ -833,6 +833,8 @@ const AskContext = struct {
     session_write_mutex: std.Io.Mutex = .init,
     /// `experimental.workspace_capture`, from startup.
     workspace_capture: bool = false,
+    /// `show_thinking`, from startup.
+    show_thinking: bool = false,
     /// The sandbox policy, loaded when `experimental.sandbox_execution` is on.
     sandbox_policy: ?*sandbox_policy.Policy = null,
     /// This run's turn captures, when `workspace_capture` is on (D98).
@@ -2062,6 +2064,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.context_limits.applyCommandLine(cfg.context_limit_overrides);
     ctx.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, cfg.tool_placement_overrides);
     ctx.fast_mode = startup.fast_mode;
+    ctx.show_thinking = startup.show_thinking;
     ctx.persisted_ultrafast_mode = startup.configured_ultrafast_mode;
     ctx.ultrafast_mode = startup.ultrafast_mode;
     ctx.provider_order = startup.provider_order;
@@ -2750,6 +2753,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .ctx = @ptrCast(ctx),
         .agent_stream_provider = ctx.agentStreamProvider(),
         .render_assistant_text = ctx.output_mode.isTerminal(),
+        .request_reasoning = ctx.show_thinking,
         .tool_registry = ctx.toolRegistry(),
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
@@ -2786,6 +2790,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .propagate_grant = propagateGrant,
         .push_event = pushEvent,
         .push_text = pushText,
+        .push_reasoning_delta = pushReasoningDelta,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -3905,6 +3910,19 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
         },
         else => {},
     }
+}
+
+fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    if (!ctx.show_thinking or delta.len == 0) return;
+    var rendered: std.Io.Writer.Allocating = .init(ctx.alloc);
+    defer rendered.deinit();
+    try rendered.writer.writeAll(ui_render.dim_style);
+    try rendered.writer.writeAll("✦ ");
+    try rendered.writer.print("{f}", .{text_utils.terminalSafeMultiline(delta)});
+    try rendered.writer.writeAll(ui_render.reset_style);
+    try rendered.writer.writeAll("\n");
+    try ctx.writeStderr(rendered.written());
 }
 
 fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {

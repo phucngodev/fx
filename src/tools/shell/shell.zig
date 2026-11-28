@@ -370,8 +370,15 @@ fn decode_input(
     if (raw != .object) return null;
     const raw_action = raw.object.get("action") orelse return null;
     if (raw_action != .string) return null;
-    const action = std.meta.stringToEnum(Action, raw_action.string) orelse
-        return null;
+    const action = std.meta.stringToEnum(Action, raw_action.string) orelse blk: {
+        // Some models put the command in `action` instead of `command`. With
+        // no `command`, the action value is unmistakably the command, so move
+        // it as the missing-action path in requestCorrectionFor does.
+        if (raw.object.contains("command")) return null;
+        try raw.object.put(arena, "command", raw_action);
+        try raw.object.put(arena, "action", .{ .string = "run" });
+        break :blk Action.run;
+    };
     elideKnownNullFields(&raw.object);
     elideEmptyFieldsOutsideAction(&raw.object, action);
     var login_shell_buffer: [4096]u8 = undefined;
@@ -4366,6 +4373,16 @@ fn decodeOrFail(ctx: tool_dispatch.DispatchContext, args_json: []const u8) !tool
             return error.TestUnexpectedResult;
         },
     };
+}
+
+test "a command written in action is moved to command and run" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
+    const input = try decodeOrFail(ctx, "{\"action\":\"printf ok\"}");
+    defer input.deinit(alloc);
+    const value = input.as(OwnedInput).value;
+    try std.testing.expectEqual(.run, value.action);
+    try std.testing.expectEqualStrings("printf ok", value.command.?);
 }
 
 test "shell decoder drops empty fields the action does not take" {

@@ -40,6 +40,7 @@ pub const Availability = union(enum) {
 
 pub const StatuslineItem = enum {
     context,
+    enabled,
     session,
     workspace,
 };
@@ -117,6 +118,7 @@ pub const UserSettingsPatch = struct {
     prompt_history_enabled: ?bool = null,
     statusline_item: ?StatuslineItemPatch = null,
     session_titles: ?bool = null,
+    show_thinking: ?bool = null,
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
@@ -169,6 +171,7 @@ pub const UserSettingsPatch = struct {
             self.prompt_history_enabled == null and
             self.statusline_item == null and
             self.session_titles == null and
+            self.show_thinking == null and
             self.notification_turn_end == null and
             self.notification_attention_required == null and
             self.notification_max == null and
@@ -1427,6 +1430,7 @@ fn applyUserPatchToRoot(
     if (patch.collapse_tool_calls) |value| application.changed = try putBool(arena, &root.object, "collapse_tool_calls", value) or application.changed;
     if (patch.update_channel) |value| application.changed = try putString(arena, &root.object, "update_channel", value.label()) or application.changed;
     if (patch.session_titles) |value| application.changed = try putBool(arena, &root.object, "session_titles", value) or application.changed;
+    if (patch.show_thinking) |value| application.changed = try putBool(arena, &root.object, "show_thinking", value) or application.changed;
 
     if (patch.prompt_history_enabled) |enabled| {
         var prompt_history = if (root.object.getPtr("prompt_history")) |value| blk: {
@@ -1659,6 +1663,7 @@ fn cleanupLegacyWorkspacePreferences(
         if (patch.statusline_item) |item_patch| {
             const legacy_field: ?UserPreferenceField = switch (item_patch.item) {
                 .context => .statusline_context,
+                .enabled => null,
                 .session => .statusline_session,
                 .workspace => null,
             };

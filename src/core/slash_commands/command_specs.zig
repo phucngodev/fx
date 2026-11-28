@@ -76,12 +76,16 @@ pub const SlashKind = enum {
     fast,
     ultrafast,
     statusline,
+    thinking,
     notifications,
     theme,
     workspace,
     shell,
     sandbox,
     version,
+    /// A command loaded from `$FX_HOME/commands/*.md`. The submit path
+    /// expands it into a prompt before command dispatch.
+    custom_command,
 };
 
 pub const OptionDoc = struct {
@@ -337,6 +341,12 @@ pub fn matchesSlashExact(registry: SlashRegistry, cmd: []const u8, kind: SlashKi
 
 pub fn matchedSlashPrefix(registry: SlashRegistry, cmd: []const u8, kind: SlashKind) ?[]const u8 {
     return registry.matchEntryPrefix(cmd, slashSpecPtr(registry, kind));
+}
+
+/// Like `matchedSlashPrefix` for a specific spec, needed when several specs
+/// share a kind, as user-defined commands do.
+pub fn matchedSlashSpecPrefix(registry: SlashRegistry, cmd: []const u8, spec: *const SlashSpec) ?[]const u8 {
+    return registry.matchEntryPrefix(cmd, spec);
 }
 
 pub fn renderTopLevelHelp(alloc: Allocator, registry: TopLevelRegistry, columns: usize, version: []const u8) ![]u8 {
@@ -666,6 +676,9 @@ pub fn slashCompletionCount(registry: SlashRegistry, prefix: []const u8) usize {
     if (statuslineArgCompletionPrefix(prefix)) |query| {
         return statuslineArgCompletionCount(query);
     }
+    if (thinkingArgCompletionPrefix(prefix)) |query| {
+        return thinkingArgCompletionCount(query);
+    }
     if (notificationsArgCompletionPrefix(prefix)) |query| {
         return notificationsArgCompletionCount(query);
     }
@@ -689,6 +702,9 @@ pub fn nthSlashCompletion(registry: SlashRegistry, prefix: []const u8, n: usize)
     if (statuslineArgCompletionPrefix(prefix)) |query| {
         return nthStatuslineArgCompletion(query, n);
     }
+    if (thinkingArgCompletionPrefix(prefix)) |query| {
+        return nthThinkingArgCompletion(query, n);
+    }
     if (notificationsArgCompletionPrefix(prefix)) |query| {
         return nthNotificationsArgCompletion(query, n);
     }
@@ -709,6 +725,7 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     if (mcpVerbsOn() and argCompletionPrefix(prefix, "/mcp") != null) return "/mcp ".len;
     if (argCompletionPrefix(prefix, "/launch") != null) return "/launch ".len;
     if (statuslineArgCompletionPrefix(prefix) != null) return "/statusline ".len;
+    if (thinkingArgCompletionPrefix(prefix) != null) return "/thinking ".len;
     if (notificationsArgCompletionPrefix(prefix) != null) return "/sound ".len;
     if (themeArgCompletionPrefix(prefix) != null) return "/theme ".len;
     if (permissionsArgCompletionPrefix(prefix) != null) return "/permissions ".len;
@@ -731,6 +748,9 @@ pub fn nthSlashCompletionLabel(registry: SlashRegistry, prefix: []const u8, n: u
     }
     if (statuslineArgCompletionPrefix(prefix)) |query| {
         return nthStatuslineArgLabel(query, n);
+    }
+    if (thinkingArgCompletionPrefix(prefix)) |query| {
+        return nthThinkingArgLabel(query, n);
     }
     if (notificationsArgCompletionPrefix(prefix)) |query| {
         return nthNotificationsArgLabel(query, n);
@@ -756,6 +776,7 @@ pub fn nthSlashCompletionDescription(registry: SlashRegistry, prefix: []const u8
     }
     if (allowlistArgCompletionPrefix(prefix) != null) return null;
     if (statuslineArgCompletionPrefix(prefix) != null) return null;
+    if (thinkingArgCompletionPrefix(prefix) != null) return null;
     if (notificationsArgCompletionPrefix(prefix) != null) return null;
     if (permissionsArgCompletionPrefix(prefix) != null) return null;
     if (workspaceArgCompletionPrefix(prefix) != null) return null;
@@ -828,9 +849,16 @@ fn allowlistCompletionHasArgs(command: []const u8) bool {
 }
 
 const statusline_arg_completions = [_][]const u8{
+    "/statusline on",
+    "/statusline off",
     "/statusline context",
     "/statusline session",
     "/statusline workspace",
+};
+
+const thinking_arg_completions = [_][]const u8{
+    "/thinking on",
+    "/thinking off",
 };
 
 const notifications_arg_completions = [_][]const u8{
@@ -1029,6 +1057,10 @@ pub fn statuslineArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/statusline");
 }
 
+pub fn thinkingArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+    return argCompletionPrefix(prefix, "/thinking");
+}
+
 pub fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/sound");
 }
@@ -1055,6 +1087,10 @@ fn argCompletionCount(completions: []const []const u8, command_with_space_len: u
 
 fn statuslineArgCompletionCount(query: []const u8) usize {
     return argCompletionCount(&statusline_arg_completions, "/statusline ".len, query);
+}
+
+fn thinkingArgCompletionCount(query: []const u8) usize {
+    return argCompletionCount(&thinking_arg_completions, "/thinking ".len, query);
 }
 
 fn notificationsArgCompletionCount(query: []const u8) usize {
@@ -1091,6 +1127,15 @@ fn nthStatuslineArgCompletion(query: []const u8, n: usize) ?[]const u8 {
 fn nthStatuslineArgLabel(query: []const u8, n: usize) ?[]const u8 {
     const full = nthStatuslineArgCompletion(query, n) orelse return null;
     return full["/statusline ".len..];
+}
+
+fn nthThinkingArgCompletion(query: []const u8, n: usize) ?[]const u8 {
+    return nthArgCompletion(&thinking_arg_completions, "/thinking ".len, query, n);
+}
+
+fn nthThinkingArgLabel(query: []const u8, n: usize) ?[]const u8 {
+    const full = nthThinkingArgCompletion(query, n) orelse return null;
+    return full["/thinking ".len..];
 }
 
 fn nthNotificationsArgCompletion(query: []const u8, n: usize) ?[]const u8 {
@@ -2060,6 +2105,9 @@ test "slash specs cover every SlashKind" {
     }
     inline for (@typeInfo(SlashKind).@"enum".field_values) |field_value| {
         const kind: SlashKind = @fromBackingInt(@intCast(field_value));
+        // Runtime-only commands are loaded into the app registry, not into
+        // the built-in registry this test inspects.
+        if (kind == .custom_command or kind == .thinking) continue;
         try std.testing.expect(seen[@backingInt(kind)]);
         _ = slashSpec(registry, kind);
     }

@@ -478,6 +478,17 @@ fn resolveBoundedAbsoluteFileTarget(
     }
 }
 
+/// The workspace root when the absolute target is inside it, so a sandbox that
+/// grants the workspace but denies its ancestors needs no walk from `/`.
+fn boundedFileTargetAnchor(workspace_root: []const u8, absolute: []const u8, max_len: usize) ?[]const u8 {
+    if (workspace_root.len <= 1 or workspace_root.len > absolute.len or workspace_root.len > max_len) return null;
+    const anchor = std.mem.trimEnd(u8, workspace_root, "/");
+    if (anchor.len <= 1 or anchor.len > max_len) return null;
+    if (!std.mem.startsWith(u8, absolute, anchor)) return null;
+    if (absolute.len != anchor.len and absolute[anchor.len] != std.Io.Dir.path.sep) return null;
+    return anchor;
+}
+
 const BoundedTraversalStep = union(enum) {
     restart_path_len: usize,
     complete: struct {
@@ -511,12 +522,33 @@ fn traverseBoundedAbsoluteFileTarget(
         null;
 
     const zio = io_mod.getIo();
-    var current_dir = std.Io.Dir.openDirAbsolute(zio, "/", .{ .follow_symlinks = false }) catch |err| {
+    var iter = PathComponentIterator.init(absolute);
+    // A sandbox can grant the workspace while denying its ancestors, so a walk
+    // from `/` fails before reaching it. Open the workspace root directly and
+    // keep the no-follow walk for every component below it.
+    var anchor_len: usize = 1;
+    var anchored = false;
+    if (workspace_target) {
+        if (boundedFileTargetAnchor(workspace_root, absolute, path_scratch.len)) |anchor| {
+            anchor_len = anchor.len;
+            anchored = true;
+        }
+    }
+    const open_path: []const u8 = if (anchored) absolute[0..anchor_len] else "/";
+    var current_dir = std.Io.Dir.openDirAbsolute(zio, open_path, .{ .follow_symlinks = false }) catch |err| {
         return mapDirOpenError(err);
     };
     defer current_dir.close(zio);
-
-    var iter = PathComponentIterator.init(absolute);
+    if (anchored) {
+        @memcpy(path_scratch[1..anchor_len], open_path[1..]);
+        path_len = anchor_len;
+        workspace_anchor_end = anchor_len;
+        var anchor_iter = PathComponentIterator.init(open_path);
+        while (anchor_iter.next()) |component| {
+            const consumed = iter.next() orelse return error.InvalidPath;
+            if (!std.mem.eql(u8, component, consumed)) return error.InvalidPath;
+        }
+    }
     if (!iter.hasNext()) {
         return .{ .complete = .{
             .path_len = path_len,
@@ -693,6 +725,20 @@ const PathComponentIterator = struct {
         return copy.next() != null;
     }
 };
+
+test "bounded file target anchors at the workspace root for workspace targets" {
+    try std.testing.expectEqualStrings(
+        "/Users/example/work",
+        boundedFileTargetAnchor("/Users/example/work", "/Users/example/work/src/file.txt", 4096).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/Users/example/work",
+        boundedFileTargetAnchor("/Users/example/work/", "/Users/example/work/file.txt", 4096).?,
+    );
+    try std.testing.expect(boundedFileTargetAnchor("/Users/example/work", "/Users/example/other/file.txt", 4096) == null);
+    try std.testing.expect(boundedFileTargetAnchor("/", "/Users/example/file.txt", 4096) == null);
+    try std.testing.expect(boundedFileTargetAnchor("/Users/example/work", "/Users/example/work/src/file.txt", 10) == null);
+}
 
 fn boundedResolution(
     workspace_root: []const u8,

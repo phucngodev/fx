@@ -912,6 +912,7 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
     if (@as(Tag, a) != @as(Tag, b)) return false;
     return switch (a) {
         .text => |t| std.mem.eql(u8, t, b.text),
+        .thinking => |t| std.mem.eql(u8, t, b.thinking),
         .attempt_restart => |t| std.mem.eql(u8, t, b.attempt_restart),
         .thematic_rule, .attempt_start, .operational_text_shown => true,
         .code_block => |cb| std.mem.eql(u8, cb.language, b.code_block.language) and

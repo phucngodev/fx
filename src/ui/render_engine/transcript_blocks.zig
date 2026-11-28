@@ -183,6 +183,7 @@ pub const AssistantTurnSegments = struct {
 
 pub const RawEntryClass = enum {
     welcome,
+    thinking,
     turn_summary,
     tool_status,
     command_output,
@@ -255,6 +256,7 @@ pub const RowProvenance = struct {
 pub fn blockKindForRawClass(class: RawEntryClass) TranscriptBlockKind {
     return switch (class) {
         .welcome => .welcome,
+        .thinking => .system_notice,
         .turn_summary => .turn_summary,
         .tool_status => .tool_status,
         .command_output => .command_output,
@@ -316,6 +318,7 @@ pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
         },
         .raw_bytes => |raw| switch (raw.class) {
             .welcome => .welcome,
+            .thinking => .system_notice,
             .turn_summary => .turn_summary,
             .tool_status => .tool_status,
             .command_output => .command_output,

@@ -161,6 +161,13 @@ pub fn mcpCredentialsPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{ mcp_credentials_dir_name, mcp_credentials_file_name });
 }
 
+pub const commands_dir_name = "commands";
+
+/// The folder of user-defined slash commands: `$FX_HOME/commands`.
+pub fn commandsDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{commands_dir_name});
+}
+
 pub fn managedSkillsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{managed_skills_dir_name});
 }

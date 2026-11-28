@@ -272,6 +272,9 @@ pub const AgentRuntimeDeps = struct {
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     flush_assistant_stream_per_content_chunk: bool = false,
     render_assistant_text: bool = true,
+    /// Ask for a reasoning option on a model that supports it when the host
+    /// wants raw thinking text, without changing the person's saved effort.
+    request_reasoning: bool = false,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
     context_registry: ?context_contract.Registry = null,

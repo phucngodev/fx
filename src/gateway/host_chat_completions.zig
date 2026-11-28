@@ -241,7 +241,13 @@ test "host chat completions context refuses settings it cannot honor" {
     }) |json| {
         try std.testing.expectError(error.InvalidConfiguredProvider, Context.init(alloc, fake.transport(), json));
     }
-    try std.testing.expectError(error.InsecureBaseUrl, Context.init(alloc, fake.transport(),
+    // Plain HTTP to any host is a valid provider endpoint now. The caller
+    // chose it, and the transport supports both schemes.
+    var plain = try Context.init(alloc, fake.transport(),
         \\{"plain":{"protocol":"openai-chat-completions","base_url":"http://models.example/v1","auth":{"type":"none"}}}
+    );
+    defer plain.deinit(alloc);
+    try std.testing.expectError(error.UnsupportedBaseUrlScheme, Context.init(alloc, fake.transport(),
+        \\{"plain":{"protocol":"openai-chat-completions","base_url":"ftp://models.example/v1","auth":{"type":"none"}}}
     ));
 }

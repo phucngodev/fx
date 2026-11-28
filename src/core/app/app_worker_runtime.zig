@@ -8,6 +8,7 @@ const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_code_cde_runtime = @import("app_code_cde_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
@@ -44,6 +45,10 @@ const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 /// milliseconds, and hundreds can be queued at once. Every slice costs a
 /// frame, so a shorter budget makes the whole turn slower.
 pub const interactive_drain_budget_ns: i128 = 32 * std.time.ns_per_ms;
+/// A time-bounded drain checks for queued keystrokes this often and yields to
+/// them, so a keystroke that lands mid-drain is not held to the end of the
+/// whole budget (R2.1).
+pub const interactive_input_yield_check_ns: i128 = 2 * std.time.ns_per_ms;
 const InputRuntime = core_input_runtime.Runtime;
 
 const CancelledEventAdmission = enum {
@@ -70,6 +75,9 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 
 fn discardThematicRule(_: *anyopaque) !void {}
 fn discardPicker(_: *anyopaque) !void {}
+fn discardThinking(_: *anyopaque, text: []const u8) !void {
+    _ = text;
+}
 fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event) !void {
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
@@ -92,6 +100,7 @@ pub const WorkerEventHandlers = struct {
     write_user_prompt: *const fn (*anyopaque, types.UserTurn) anyerror!void,
     write_user_prompt_with_skill_bindings: ?*const fn (*anyopaque, types.UserTurn, []const worker_runtime.SkillBinding, []const worker_runtime.SkillDisplaySpan) anyerror!void = null,
     append_text: *const fn (*anyopaque, []const u8) anyerror!void,
+    append_thinking: *const fn (*anyopaque, []const u8) anyerror!void = discardThinking,
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
@@ -1194,6 +1203,17 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Whether stdin has a byte waiting. A drain yields to it so typing
+        /// stays responsive while a streaming agent's backlog is applied
+        /// (R2.1).
+        fn interactiveInputPending(app: *App) bool {
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
+            }
+            if (comptime !@hasField(App, "terminal")) return false;
+            return app.terminal.inputWaiting();
+        }
+
         fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128) !void {
             errdefer if (comptime @hasDecl(@TypeOf(agent.worker), "failPendingHistoryPublication")) {
                 agent.worker.failPendingHistoryPublication(error.HistoryPublicationDeliveryFailed);
@@ -1223,10 +1243,12 @@ pub fn Runtime(comptime App: type) type {
 
             // A take's cancellation snapshot stays with the events taken under
             // it, so a batch that carries one is never split.
+            const started_ns = io_mod.nanoTimestamp();
             const deadline_ns: ?i128 = if (budget_ns) |budget|
-                if (taken.cancelled_turn_id == null) io_mod.nanoTimestamp() + budget else null
+                if (taken.cancelled_turn_id == null) started_ns + budget else null
             else
                 null;
+            var next_input_check_ns: i128 = started_ns;
             var segment_scan: HeadSegmentScan = taken.head_segment orelse .fresh;
             var interrupted_segment = segmentInterrupted(
                 scanSegment(segment_scan, batch.events.items),
@@ -1236,6 +1258,20 @@ pub fn Runtime(comptime App: type) type {
 
             events: while (batch.claim()) |event| {
                 if (!first_event) {
+                    if (deadline_ns != null) {
+                        const now_ns = io_mod.nanoTimestamp();
+                        if (now_ns >= next_input_check_ns) {
+                            next_input_check_ns = now_ns + interactive_input_yield_check_ns;
+                            if (interactiveInputPending(app)) {
+                                try retainClaimedEventAndSuffixForBudget(
+                                    agent,
+                                    &batch,
+                                    if (startsSegment(event)) null else segment_scan,
+                                );
+                                break :events;
+                            }
+                        }
+                    }
                     const starts_segment = startsSegment(event);
                     if (budgetSpent(deadline_ns)) {
                         try retainClaimedEventAndSuffixForBudget(
@@ -1281,6 +1317,18 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         },
+                    }
+                }
+
+                // Every worker event passes the drain, including the begin
+                // variants the UI queues directly when a prompt was already
+                // presented. The agent runtime's push callback only sees a
+                // subset, so Code's status must be reported here (R1.8).
+                // Only main's events own the terminal's Code session: a
+                // subagent finishing must not mark main's turn idle.
+                if (comptime @hasField(App, "code_cde") and @hasField(App, "main_agent")) {
+                    if (agent == &app.main_agent) {
+                        app_code_cde_runtime.reportWorkerEvent(app, &event);
                     }
                 }
 
@@ -1381,6 +1429,9 @@ pub fn Runtime(comptime App: type) type {
                                     "chunk_bytes={d}",
                                     .{text.len},
                                 );
+                            },
+                            .thinking => |text| {
+                                try handlers.append_thinking(handlers.ctx, text);
                             },
                             .table => |table| {
                                 drain_owns_current = false;
@@ -1866,6 +1917,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
+            if (comptime @hasField(App, "thinking_line_id")) {
+                app.thinking_line_id = 0;
+                app.thinking_rendered.clearRetainingCapacity();
+                app.thinking_pending.clearRetainingCapacity();
+                app.thinking_full = false;
+            }
             agent.stream = .{};
             if (clear_route_recovery and app.shell.worker_status_state().clear()) {
                 app.shell.render_requests.request(.footer);
@@ -2529,6 +2586,13 @@ const FakeApp = struct {
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: InputRuntime = .{},
     shell: FakeShell = .{},
+    terminal: struct {
+        readable: bool = false,
+
+        fn inputWaiting(self: @This()) bool {
+            return self.readable;
+        }
+    } = .{},
     pacer: FakePacer = .{},
     subagents: FakeSubagents = .{},
     should_exit: bool = false,
@@ -6386,6 +6450,25 @@ test "a time-bounded drain with a large budget applies the whole batch" {
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), std.time.ns_per_s * 60);
     try std.testing.expectEqual(@as(usize, 3), capture.texts.items.len);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
+}
+
+test "a time-bounded drain yields to pending stdin before its budget expires" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+
+    var events: [24]BudgetEvent = undefined;
+    for (&events) |*event| event.* = .{ .text = "a" };
+    try queueBudgetEvents(&app, &events);
+    app.terminal.readable = true;
+
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), std.time.ns_per_s * 60);
+
+    // One event is applied before the input check, then the rest is put back.
+    try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
+    try std.testing.expectEqual(events.len - 1, app.main_agent.worker.events.items.len);
+    try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
 }
 
 test "a time-bounded split keeps an earlier turn's tail when a later turn is cancelled" {

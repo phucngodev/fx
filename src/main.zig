@@ -184,6 +184,10 @@ const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
+const code_cde = @import("core/code_cde/code_cde.zig");
+const app_code_cde_runtime = @import("core/app/app_code_cde_runtime.zig");
+const app_user_commands_runtime = @import("core/app/app_user_commands_runtime.zig");
+const user_commands = @import("core/user_commands/user_commands.zig");
 const shell_runtime = @import("ui/shell_runtime.zig");
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
@@ -497,7 +501,16 @@ const App = struct {
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slashRegistry();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
+        if (self.slash_specs.items.len > 0) registry.commands = self.slash_specs.items;
         return registry;
+    }
+
+    pub fn configureUserCommands(self: *App) void {
+        app_user_commands_runtime.configure(self);
+    }
+
+    pub fn reportUserCommandProblems(self: *App) void {
+        app_user_commands_runtime.reportProblems(self);
     }
 
     pub fn skillsCommandProvider(_: *const Self) skill_commands.Provider {
@@ -557,6 +570,7 @@ const App = struct {
             self.terminal,
             &self.should_exit,
             RenderAppRuntime.eventLoopCallbacks(self),
+            null,
         )) |exit_cause| {
             if (exit_cause == .input_closed) self.should_exit = true;
             return;
@@ -650,6 +664,9 @@ const App = struct {
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_check: token_pass_check.State = .{},
     workspace_root: []u8 = &.{},
+    user_commands: user_commands.Catalog = .{},
+    slash_specs: std.ArrayList(command_specs.SlashSpec) = .empty,
+    code_cde: code_cde.Client = .{},
     workspace_identity: statusline_identity.Runtime = .{},
     workspace_host: WorkspaceHostRuntime = .{},
     workspace: app_workspace_runtime.State = .{},
@@ -765,6 +782,9 @@ const App = struct {
     theme_catalog: @import("core/themes/themes.zig").Live = .{},
     /// What the live check last saw of the profile's theme.
     theme_sync: app_theme_runtime.State = .{},
+    /// One drain budget shared by every agent this loop tick, so hidden
+    /// agents cannot each spend a full budget after a key has arrived.
+    interactive_drain_deadline_ns: ?i128 = null,
     skills: skill_runtime.Runtime = .{},
     file_index: file_index_mod.FileIndex = .{},
     context_enabled: bool = true,
@@ -779,7 +799,17 @@ const App = struct {
     rex_resume_rule_enabled: bool = true,
 
     statusline_context: bool = false,
+    statusline_enabled: bool = true,
     statusline_session: bool = false,
+    /// Resolved `show_thinking` preference: stream raw model thinking text.
+    show_thinking: bool = false,
+    /// The current turn's accumulated raw thinking text, capped in size.
+    /// Already-escaped thinking bytes and the trailing partial UTF-8 bytes
+    /// held until the next chunk completes them.
+    thinking_rendered: std.ArrayList(u8) = .empty,
+    thinking_pending: std.ArrayList(u8) = .empty,
+    thinking_full: bool = false,
+    thinking_line_id: u32 = 0,
     /// Resolved `session_titles` preference: generate a model-written session
     /// title from the first prompt of a fresh session.
     session_title_generation: bool = true,
@@ -965,6 +995,7 @@ const App = struct {
             app.auto_upgrade_enabled = false;
         }
         if (comptime !host_profile.auto_upgrade) app.auto_upgrade_enabled = false;
+        app.configureUserCommands();
         try HostConfigAppRuntime.restore(&app, &app.main_agent, builtin_modes.registry);
         SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
         return app;
@@ -976,6 +1007,10 @@ const App = struct {
 
     pub fn persistAcceptedPermissionMode(self: *App, mode: PermissionMode) !void {
         HostConfigAppRuntime.persistPermissionMode(self, mode);
+    }
+
+    pub fn configureCodeCde(self: *App) void {
+        app_code_cde_runtime.configure(self);
     }
 
     pub fn configureNotifications(self: *App, agent: *agents.Agent) !void {
@@ -1129,6 +1164,11 @@ const App = struct {
         kind: hooks.AttentionKind,
     ) void {
         NotificationAppRuntime.dispatchAttentionRequired(self, SessionAppRuntime.activeSessionId(agent), turn_id, kind);
+        app_code_cde_runtime.needsInput(self, switch (kind) {
+            .permission => "Approve a command?",
+            .question => "Answer a question",
+            .route_recovery => "Model connection needs attention",
+        });
     }
 
     /// Must be called after init() returns so the AutoUpgrade thread
@@ -1183,6 +1223,7 @@ const App = struct {
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
+        app_code_cde_runtime.sessionEnded(self);
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
@@ -1300,6 +1341,8 @@ const App = struct {
         // not write to the profile directory.
         const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
         self.auth.stopProviderPreparation();
+        self.thinking_rendered.deinit(self.alloc);
+        self.thinking_pending.deinit(self.alloc);
         // Client.deinit releases the herdr pane (clear agent + label) when enabled.
         self.herdr.deinit();
         self.stopStream(main_agent);
@@ -1321,6 +1364,12 @@ const App = struct {
         AgentsAppRuntime.stopChildren(self, .cooperative);
         if (main_agent.worker_thread) |thread| thread.join();
         shutdown_trace.mark("worker_thread_joined");
+        // The worker may still have been reporting to Code or looking up a
+        // slash command when shutdown was requested. Free those only now.
+        app_code_cde_runtime.sessionEnded(self);
+        self.code_cde.deinit();
+        self.slash_specs.deinit(self.alloc);
+        self.user_commands.deinit(self.alloc);
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
         // agent's session closed its own warmer with it.
@@ -3139,6 +3188,72 @@ const App = struct {
         try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, text, record, class);
     }
 
+    /// Streams one raw reasoning chunk into a single dim transcript line.
+    /// Only the new bytes are escaped; the accumulated line is never decoded
+    /// again. The text is display-only and never reaches the provider.
+    pub fn writeThinkingText(self: *App, text: []const u8) !void {
+        if (!self.show_thinking or text.len == 0) return;
+        const max_thinking_bytes = 32 * 1024;
+        try self.thinking_pending.appendSlice(self.alloc, text);
+        const complete = text_utils.completeUtf8Prefix(self.thinking_pending.items);
+        if (!self.thinking_full and complete > 0) {
+            const room = max_thinking_bytes -| self.thinking_rendered.items.len;
+            var take = @min(complete, room);
+            // The cap must not split a multi-byte character.
+            take = text_utils.completeUtf8Prefix(self.thinking_pending.items[0..take]);
+            if (take > 0) {
+                var escaped: std.Io.Writer.Allocating = .init(self.alloc);
+                defer escaped.deinit();
+                try escaped.writer.print("{f}", .{text_utils.terminalSafeMultiline(self.thinking_pending.items[0..take])});
+                try self.thinking_rendered.appendSlice(self.alloc, escaped.written());
+            }
+            if (take < complete) self.thinking_full = true;
+        }
+        const remaining = self.thinking_pending.items.len - complete;
+        if (remaining > 0) @memmove(self.thinking_pending.items[0..remaining], self.thinking_pending.items[complete..]);
+        self.thinking_pending.items.len = remaining;
+
+        var line: std.Io.Writer.Allocating = .init(self.alloc);
+        defer line.deinit();
+        try line.writer.writeAll(ui_render.dim_style);
+        try line.writer.writeAll("✦ ");
+        // Each hard line is painted into a fresh VT grid, so the leading
+        // style does not survive an embedded newline. Reassert it.
+        for (self.thinking_rendered.items, 0..) |byte, index| {
+            try line.writer.writeByte(byte);
+            if (byte == '\n' and index + 1 < self.thinking_rendered.items.len) {
+                try line.writer.writeAll(ui_render.reset_style);
+                try line.writer.writeAll(ui_render.dim_style);
+            }
+        }
+        try line.writer.writeAll(ui_render.reset_style);
+        try line.writer.writeAll("\n");
+
+        // Replace only our own trailing line. A later replaceable line from
+        // another feature must stay untouched; start a new thinking line then.
+        if (self.thinkingLineIsTrailing()) {
+            if (try self.shell.replaceTrailingTranscriptLine(
+                self.alloc,
+                &self.metrics,
+                line.written(),
+            )) return;
+        }
+        self.thinking_line_id = try self.shell.appendReplaceableTranscriptLineClassified(
+            self.alloc,
+            &self.metrics,
+            line.written(),
+            .thinking,
+        );
+    }
+
+    fn thinkingLineIsTrailing(self: *const App) bool {
+        if (self.thinking_line_id == 0) return false;
+        const entries = self.shell.notebook.entries.items;
+        return entries.len > 0 and
+            entries[entries.len - 1].id() == self.thinking_line_id and
+            self.shell.rawEntryClass(self.thinking_line_id) == .thinking;
+    }
+
     pub fn writeCompletedToolStatus(
         self: *App,
         kind: types.ToolOutcomeKind,
@@ -3768,6 +3883,9 @@ const App = struct {
     pub fn loopCollectFacts(ctx: *anyopaque) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
+        // One budget for all agents in this tick, armed just before the drains
+        // so the earlier fact work cannot consume it.
+        defer self.interactive_drain_deadline_ns = null;
 
         if (comptime !host_target.is_wasm) {
             if (self.file_index.joinThreadIfDone(std.heap.c_allocator)) {
@@ -3959,6 +4077,7 @@ const App = struct {
         AgentsAppRuntime.takePosts(self);
         if (comptime !host_target.is_wasm) {
             if (self.monitor_enabled) MonitorAppRuntime.tick(self);
+            self.interactive_drain_deadline_ns = io_mod.nanoTimestamp() + app_worker_runtime.interactive_drain_budget_ns;
         }
         try tickAgentInContext({}, self, self.screenAgent());
         // Every other agent keeps working while it is hidden, each handled in
@@ -4238,9 +4357,14 @@ const App = struct {
         if (comptime host_target.is_wasm) {
             try WorkerAppRuntime.tick(self, agent, handlers);
         } else {
-            // Past the budget the drain puts the rest back, so the loop reads
-            // keys and paints before applying them.
-            try WorkerAppRuntime.tickWithinBudget(self, agent, handlers, app_worker_runtime.interactive_drain_budget_ns);
+            // Past the shared budget the drain puts the rest back, so the loop
+            // reads keys and paints before applying them. Every agent in this
+            // tick draws from the same deadline.
+            const budget_ns = if (self.interactive_drain_deadline_ns) |deadline|
+                @max(0, deadline - io_mod.nanoTimestamp())
+            else
+                app_worker_runtime.interactive_drain_budget_ns;
+            try WorkerAppRuntime.tickWithinBudget(self, agent, handlers, budget_ns);
         }
     }
 

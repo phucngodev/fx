@@ -570,6 +570,28 @@ fn collectRootFingerprints(
             root.path,
             .{ .follow_symlinks = false },
         ) catch |err| {
+            if (err == error.AccessDenied or err == error.PermissionDenied) {
+                // The sandbox can deny stat on the path while allowing the
+                // directory itself to be opened. Fingerprint the handle so
+                // catalog refresh still notices added or removed skills.
+                var opened = openSkillRoot(alloc, root, .{ .iterate = true }) catch {
+                    fingerprints[filled] = .{ .path = path, .exists = false };
+                    continue;
+                };
+                defer opened.close(io_mod.getIo());
+                const opened_stat = opened.stat(io_mod.getIo()) catch {
+                    fingerprints[filled] = .{ .path = path, .exists = false };
+                    continue;
+                };
+                fingerprints[filled] = .{
+                    .path = path,
+                    .exists = true,
+                    .inode = opened_stat.inode,
+                    .mtime = opened_stat.mtime,
+                    .candidate_digest = try candidateDirectoryDigest(alloc, root),
+                };
+                continue;
+            }
             if (err == error.FileNotFound or err == error.NotDir) {
                 fingerprints[filled] = .{ .path = path, .exists = false };
                 continue;
@@ -602,7 +624,10 @@ fn candidateDirectoryDigest(
     alloc: Allocator,
     root: SkillRoot,
 ) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    var dir = try openSkillRoot(alloc, root, .{ .iterate = true });
+    var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return @splat(0),
+        else => return err,
+    };
     defer dir.close(io_mod.getIo());
     var entries = try collectSkillEntries(alloc, &dir, root.read_authority != null);
     defer freeSkillEntries(alloc, &entries);
@@ -741,12 +766,52 @@ fn openContainedDir(
     read_authority: []const u8,
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
-    const canonical_path = try io_mod.realpathAlloc(alloc, logical_path);
+    const canonical_path = io_mod.realpathAlloc(alloc, logical_path) catch |err| switch (err) {
+        // A sandbox can grant the final directory while denying the walk
+        // from `/` that realpath performs. Open it in one call, then derive
+        // its canonical path from the handle for the authority check.
+        error.AccessDenied, error.PermissionDenied => return openSingleChecked(alloc, logical_path, read_authority, options),
+        else => return err,
+    };
     defer alloc.free(canonical_path);
+    return openCanonicalDir(alloc, canonical_path, read_authority, options);
+}
+
+fn openCanonicalDir(
+    alloc: Allocator,
+    canonical_path: []const u8,
+    read_authority: []const u8,
+    options: std.Io.Dir.OpenOptions,
+) !std.Io.Dir {
     if (!try canonicalPathHasReadAuthority(alloc, read_authority, canonical_path)) {
         return error.PathOutsideReadAuthority;
     }
-    return io_mod.openDirAbsoluteNoFollow(canonical_path, options);
+    return io_mod.openDirAbsoluteNoFollow(canonical_path, options) catch |err| switch (err) {
+        // The component walk from `/` is denied; a single open of the
+        // granted path is not.
+        error.AccessDenied, error.PermissionDenied => return openSingleChecked(alloc, canonical_path, read_authority, options),
+        else => return err,
+    };
+}
+
+/// Opens a directory in one call, then checks read authority against the
+/// canonical path derived from the handle rather than from a full realpath.
+fn openSingleChecked(
+    alloc: Allocator,
+    path: []const u8,
+    read_authority: []const u8,
+    options: std.Io.Dir.OpenOptions,
+) !std.Io.Dir {
+    var no_follow = options;
+    no_follow.follow_symlinks = false;
+    var opened = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, no_follow);
+    errdefer opened.close(io_mod.getIo());
+    const opened_path = try io_mod.dirRealpathAlloc(alloc, opened, "");
+    defer alloc.free(opened_path);
+    if (!try canonicalPathHasReadAuthority(alloc, read_authority, opened_path)) {
+        return error.PathOutsideReadAuthority;
+    }
+    return opened;
 }
 
 fn pathInsideReadAuthorities(
@@ -886,7 +951,14 @@ fn appendSkillsFromDir(
     root: SkillRoot,
 ) !void {
     var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
-        if ((err == error.FileNotFound or err == error.NotDir) and rootPathIsMissing(root.path)) return;
+        if ((err == error.FileNotFound or err == error.NotDir) and rootPathIsMissing(alloc, root.path)) return;
+        // A root the sandbox will not let us see cannot hold usable skills;
+        // treat it as absent, but keep a trace so an unexpected denial is
+        // diagnosable with FX_TRACE. Symlink escapes are never swallowed here.
+        if (err == error.AccessDenied or err == error.PermissionDenied) {
+            debug_trace.logf("skills", "root unavailable cause={s} path=\"{f}\"", .{ @errorName(err), text_utils.terminalSafe(root.path) });
+            return;
+        }
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable);
         return;
@@ -910,28 +982,63 @@ fn openSkillRoot(
     root: SkillRoot,
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
-    return if (root.read_authority) |authority|
-        openContainedDir(alloc, root.path, authority, options)
-    else
-        io_mod.openDirAbsoluteNoFollow(root.path, options);
+    if (root.read_authority) |authority| return openContainedDir(alloc, root.path, authority, options);
+    return io_mod.openDirAbsoluteNoFollow(root.path, options) catch |err| switch (err) {
+        // A sandbox may deny the component walk from `/` while granting the
+        // directory itself. A single open of the same path is still allowed.
+        error.AccessDenied, error.PermissionDenied => blk: {
+            var no_follow = options;
+            no_follow.follow_symlinks = false;
+            break :blk try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root.path, no_follow);
+        },
+        else => return err,
+    };
 }
 
-fn rootPathIsMissing(path: []const u8) bool {
+/// `getcwd(3)` reads the kernel's cwd without walking ancestors, which a
+/// sandbox may deny even when the workspace itself is granted.
+fn cwdPathAlloc(alloc: Allocator) ![]u8 {
+    var buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    const ptr = std.c.getcwd(&buf, buf.len + 1) orelse return error.FileNotFound;
+    const zptr: [*:0]u8 = @ptrCast(ptr);
+    return alloc.dupe(u8, std.mem.span(zptr));
+}
+
+fn rootPathIsMissing(alloc: Allocator, path: []const u8) bool {
     if (!std.Io.Dir.path.isAbsolute(path)) return false;
+    // Prefer a path relative to the process cwd: a sandbox may grant the
+    // workspace while denying a walk from `/` through its ancestors.
+    const cwd_path = cwdPathAlloc(alloc) catch return false;
+    defer alloc.free(cwd_path);
+    if (pathing.pathInside(cwd_path, path)) {
+        const relative = std.mem.trimStart(u8, path[cwd_path.len..], "/");
+        if (relative.len == 0) return false;
+        const stat = std.Io.Dir.cwd().statFile(
+            io_mod.getIo(),
+            relative,
+            .{ .follow_symlinks = false },
+        ) catch |err| return err == error.FileNotFound or err == error.NotDir or
+            err == error.AccessDenied or err == error.PermissionDenied;
+        return stat.kind != .directory;
+    }
     var components = std.Io.Dir.path.componentIterator(path);
     const root = components.root() orelse return false;
     var component = components.next() orelse return false;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return false;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch |err| {
+        return err == error.AccessDenied or err == error.PermissionDenied;
+    };
     defer dir.close(io_mod.getIo());
 
     while (true) {
         if (std.mem.eql(u8, component.name, ".") or std.mem.eql(u8, component.name, "..")) return false;
         const stat = dir.statFile(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
-            return err == error.FileNotFound;
+            return err == error.FileNotFound or err == error.AccessDenied or err == error.PermissionDenied;
         };
         if (stat.kind != .directory) return false;
         const next_component = components.next() orelse return false;
-        const next_dir = dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false;
+        const next_dir = dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
+            return err == error.AccessDenied or err == error.PermissionDenied;
+        };
         dir.close(io_mod.getIo());
         dir = next_dir;
         component = next_component;
@@ -1165,9 +1272,23 @@ fn inspectSkillCandidateFile(
     return .{ .valid = .{ .content = content, .metadata = metadata } };
 }
 
+const SkillCandidateOpenOptions = struct {
+    /// Forces the root-anchored parent walk to report `PermissionDenied`, as a
+    /// sandbox does when it grants the catalog path but not its ancestors.
+    walk_error: ?error{PermissionDenied} = null,
+};
+
 /// Opens and validates the exact advertised candidate without rescanning skill roots.
 /// The caller must deinitialize a `.current` candidate.
 pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMemory}!SkillCandidateOpenResult {
+    return openValidatedSkillCandidateWith(alloc, skill, .{});
+}
+
+fn openValidatedSkillCandidateWith(
+    alloc: Allocator,
+    skill: Skill,
+    options: SkillCandidateOpenOptions,
+) error{OutOfMemory}!SkillCandidateOpenResult {
     const candidate_name = std.Io.Dir.path.basename(skill.path);
     if (candidate_name.len == 0) return .{ .skipped = .unreadable };
 
@@ -1178,9 +1299,20 @@ pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMe
         };
     } else strict: {
         const parent_path = std.Io.Dir.path.dirname(skill.path) orelse return .{ .skipped = .unreadable };
-        var parent_dir = io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
+        const walk: anyerror!std.Io.Dir = if (options.walk_error) |injected|
+            injected
+        else
+            io_mod.openDirAbsoluteNoFollow(parent_path, .{});
+        var parent_dir = walk catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return .missing,
+            error.AccessDenied, error.PermissionDenied =>
+            // A sandbox can grant the catalog path while denying the walk from `/`.
+            // Discovery canonicalized it, so open the parent directly and still
+            // refuse a symlink at the final component.
+            std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent_path, .{ .follow_symlinks = false }) catch
+                return .{ .skipped = .unreadable },
+            else => return .{ .skipped = .unreadable },
         };
         defer parent_dir.close(io_mod.getIo());
         break :strict parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch |err| {
@@ -1224,6 +1356,35 @@ pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMe
         .unreadable => .{ .skipped = .unreadable },
         .oversized => .{ .skipped = .oversized },
     };
+}
+
+test "openValidatedSkillCandidate reopens a catalog skill when a sandbox denies the root walk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/sandboxed/SKILL.md",
+        "---\nname: sandboxed\ndescription: sandbox path\n---\n\nSANDBOXED_BODY\n",
+    );
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills/sandboxed");
+    defer alloc.free(skill_path);
+    const skill = Skill{
+        .name = "sandboxed",
+        .description = "sandbox path",
+        .path = skill_path,
+        .source = .global_fx,
+    };
+
+    var candidate = switch (try openValidatedSkillCandidateWith(alloc, skill, .{ .walk_error = error.PermissionDenied })) {
+        .current => |current| current,
+        .missing, .name_mismatch, .skipped => return error.TestExpectedCurrentSkill,
+    };
+    defer candidate.deinit();
+    const body = try io_mod.readFileToEnd(alloc, candidate.skillFile(), 4096);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "SANDBOXED_BODY") != null);
 }
 
 fn appendSkillDiagnostic(
