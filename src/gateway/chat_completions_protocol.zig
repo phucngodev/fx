@@ -59,6 +59,10 @@ pub const Error = error{
     UnexpectedToolCall,
     InvalidChunk,
     MalformedChatCompletionsChunk,
+    /// A later chunk contradicted an identity the reply already set. The
+    /// reply never finished, so `src/gateway/client.zig` resends it as an
+    /// unreadable reply instead of ending the turn: a proxy that blocks or
+    /// fails over mid-stream does exactly this.
     ConflictingIdentity,
     InvalidFinishReason,
     InconsistentFinishReason,

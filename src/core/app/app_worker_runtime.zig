@@ -10,6 +10,7 @@ const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_code_cde_runtime = @import("app_code_cde_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
@@ -39,6 +40,17 @@ const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
+
+/// Reports an event only after the drain applied it, and only for main. A
+/// subagent finishing must not mark the terminal's Code session idle.
+fn reportCodeCde(app: anytype, agent: anytype, event: *const WorkerEvent) void {
+    const App = @TypeOf(app.*);
+    if (comptime @hasField(App, "code_cde") and @hasField(App, "main_agent")) {
+        if (agent != &app.main_agent) return;
+        app_code_cde_runtime.reportWorkerEvent(app, event);
+    }
+}
+
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
 
@@ -1500,6 +1512,7 @@ pub fn Runtime(comptime App: type) type {
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
                         app.shell.render_requests.request(.footer);
                         try handlers.write_user_prompt(handlers.ctx, prompt.*);
+                        reportCodeCde(app, agent, &event);
                     },
                     .begin_prompt_with_skill_bindings => |begin| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -1517,6 +1530,7 @@ pub fn Runtime(comptime App: type) type {
                         } else {
                             try handlers.write_user_prompt(handlers.ctx, begin.prompt);
                         }
+                        reportCodeCde(app, agent, &event);
                     },
                     .begin_presented_prompt => |turn_id| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -1534,6 +1548,7 @@ pub fn Runtime(comptime App: type) type {
                         } else {
                             return error.PresentedPromptUnsupported;
                         }
+                        reportCodeCde(app, agent, &event);
                     },
                     .begin_resumed_prompt, .begin_continued_prompt => |started| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -1553,6 +1568,7 @@ pub fn Runtime(comptime App: type) type {
                             session_notices.continued_turn_notice
                         else
                             session_notices.resumed_request_notice);
+                        reportCodeCde(app, agent, &event);
                     },
                     .append_user_feedback, .append_agent_message => |text| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -1828,6 +1844,7 @@ pub fn Runtime(comptime App: type) type {
                             app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle.*);
                         }
                         try applyToolLifecycle(app, agent, handlers.tool_lifecycle, lifecycle.*);
+                        reportCodeCde(app, agent, &event);
                     },
                     .finish_prompt => |finished| {
                         var accepted = false;
@@ -1845,6 +1862,10 @@ pub fn Runtime(comptime App: type) type {
                         const stream_before_reset = agent.stream;
                         resetStream(app, agent, false);
                         app.shell.render_requests.request(.footer);
+                        // The turn has ended even if saving or presenting it
+                        // fails below, and this event is never retried. Report
+                        // before the handler can take over `presentation_text`.
+                        reportCodeCde(app, agent, &event);
                         const delivery = try handlers.append_history_turn(handlers.ctx, finished.*);
                         accepted = true;
                         switch (delivery) {

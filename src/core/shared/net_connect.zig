@@ -37,6 +37,9 @@ const supported = switch (builtin.target.os.tag) {
     else => false,
 };
 
+/// Whether `connectUnix` can open a local socket on this platform.
+pub const unix_supported = supported;
+
 /// How long one poll(2) waits before the connect, or `net_proxy`'s wait for
 /// a CONNECT reply, checks for cancelation.
 pub const cancel_check_ms = 20;
@@ -261,6 +264,100 @@ fn awaitConnected(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
             .AGAIN, .NOMEM => return error.SystemResources,
             else => |err| return unexpected(err),
         }
+        try io.checkCancel();
+    }
+}
+
+/// Opens a Unix socket to `path`, waiting at most `timeout_ns` for the
+/// kernel's connect. The returned socket is blocking, so its write can carry
+/// its own deadline. The reporter uses this for Code's local status socket,
+/// where a listener with a full backlog must not block the session.
+pub fn connectUnix(io: std.Io, path: []const u8, timeout_ns: u64) !net.Socket {
+    if (comptime !supported) return error.AddressFamilyUnsupported;
+    if (comptime supported) return connectUnixSupported(io, path, timeout_ns);
+    return error.AddressFamilyUnsupported;
+}
+
+const UnixSocketAddress = extern union {
+    any: posix.sockaddr,
+    un: posix.sockaddr.un,
+};
+
+fn connectUnixSupported(io: std.Io, path: []const u8, timeout_ns: u64) !net.Socket {
+    try io.checkCancel();
+    const fd = try openUnixSocket();
+    var storage: UnixSocketAddress = undefined;
+    const length = unixAddressToPosix(path, &storage) catch |err| {
+        Threaded.closeFd(fd);
+        return err;
+    };
+    switch (posix.errno(posix.system.connect(fd, &storage.any, length))) {
+        .SUCCESS => {},
+        // The kernel keeps connecting after EINTR, so wait for the result.
+        .INPROGRESS, .AGAIN, .INTR => awaitUnixConnected(io, fd, timeout_ns) catch |err| {
+            Threaded.closeFd(fd);
+            return err;
+        },
+        else => |err| {
+            Threaded.closeFd(fd);
+            return connectError(err);
+        },
+    }
+    setBlocking(fd) catch |err| {
+        Threaded.closeFd(fd);
+        return err;
+    };
+    return .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } };
+}
+
+fn openUnixSocket() !posix.fd_t {
+    const flags: u32 = posix.SOCK.STREAM | if (Threaded.socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC;
+    while (true) {
+        const rc = posix.system.socket(posix.AF.UNIX, flags, 0);
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                const fd: posix.fd_t = @intCast(rc);
+                errdefer Threaded.closeFd(fd);
+                if (Threaded.socket_flags_unsupported) try setCloexec(fd);
+                try setNonblocking(fd);
+                return fd;
+            },
+            .INTR => continue,
+            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOBUFS, .NOMEM => return error.SystemResources,
+            else => |err| return unexpected(err),
+        }
+    }
+}
+
+fn unixAddressToPosix(path: []const u8, storage: *UnixSocketAddress) !posix.socklen_t {
+    if (path.len == 0 or path.len > storage.un.path.len) return error.NameTooLong;
+    storage.un = .{ .family = posix.AF.UNIX, .path = @splat(0) };
+    @memcpy(storage.un.path[0..path.len], path);
+    var path_len = path.len;
+    // The kernel wants the terminating zero inside the address when it fits.
+    if (path_len < storage.un.path.len) path_len += 1;
+    return @intCast(@offsetOf(posix.sockaddr.un, "path") + path_len);
+}
+
+/// Waits for a non-blocking connect to finish, or for `timeout_ns`. It checks
+/// for cancellation between short polls, as `awaitConnected` does.
+fn awaitUnixConnected(io: std.Io, fd: posix.fd_t, timeout_ns: u64) !void {
+    var remaining_ms: i64 = @intCast(@max(1, @divCeil(timeout_ns, std.time.ns_per_ms)));
+    while (true) {
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        const slice_ms: i32 = @intCast(@min(cancel_check_ms, remaining_ms));
+        const ready = posix.system.poll(&fds, fds.len, slice_ms);
+        switch (posix.errno(ready)) {
+            .SUCCESS => if (ready > 0) return socketError(fd),
+            .INTR => {},
+            .AGAIN, .NOMEM => return error.SystemResources,
+            else => |err| return unexpected(err),
+        }
+        remaining_ms -= slice_ms;
+        if (remaining_ms <= 0) return error.Timeout;
         try io.checkCancel();
     }
 }
