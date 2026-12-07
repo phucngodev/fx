@@ -18,6 +18,8 @@
 (*   - a model name, when one is named, is the same in every chunk; an     *)
 (*     empty model names nothing;                                          *)
 (*   - a legacy function_call is at most an all-empty placeholder;         *)
+(*   - an empty `choices: []` chunk before the finished choice carries     *)
+(*     nothing and is ignored, unless it asserts usage early;              *)
 (*   - a trailer is `choices: []` or the finished choice again, with       *)
 (*     usage, no new content or calls, and the same finish_reason or none; *)
 (*   - the end may come without [DONE] once the choice has finished, and a *)
@@ -119,7 +121,7 @@ WithModel(s, e) ==
 
 \* A chunk before the finished choice.
 Receive(s, e) ==
-    IF e.choice = "none" THEN Failed(s, "InvalidChunk", "early_usage")
+    IF e.choice = "none" THEN (IF e.usage THEN Failed(s, "InvalidChunk", "early_usage") ELSE s)
     ELSE IF e.fc = "full" /\ Bug # "accept_call" THEN Failed(s, "InvalidChunk", "legacy_call")
     ELSE IF e.fc = "empty" /\ Old("old_function_call") THEN Failed(s, "InvalidChunk", "function_call")
     ELSE IF e.choice = "call" THEN [s EXCEPT !.calls = TRUE]
@@ -164,7 +166,7 @@ Reduce(s, e) == IF e.kind = "chunk" THEN ReduceChunk(s, e) ELSE ReduceEnd(s, e)
 Departs(s, e) ==
     IF Named(e) /\ s.names \ {e.model} # {} THEN "conflict"
     ELSE IF e.fc = "full" THEN "legacy_call"
-    ELSE IF s.stage = "body" THEN (IF e.choice = "none" THEN "early_usage" ELSE "none")
+    ELSE IF s.stage = "body" THEN (IF e.choice = "none" /\ e.usage THEN "early_usage" ELSE "none")
     ELSE IF e.choice \in {"content", "call"} THEN "late"
     ELSE IF e.choice \in {"stop", "tools"} /\ ReasonOf(e.choice) # s.reason THEN "mismatch"
     ELSE IF ~e.usage THEN "usage"

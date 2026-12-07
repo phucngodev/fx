@@ -109,6 +109,56 @@ fn buildFallbackIo() std.Io {
     return processIo(std.Io.Threaded.global_single_threaded.io());
 }
 
+/// Opens the directory at `canonical_path`, an absolute path with no symlink
+/// on it, without following a symlink on any component. The component walk
+/// refuses a folder swapped for a link while it opens, but an OS sandbox may
+/// refuse to open a folder above the granted path for reading. Then the folder
+/// opens by its absolute name, and the opened handle's own path must still be
+/// `canonical_path`. The caller owns the returned directory handle.
+pub fn openCanonicalDirNoFollow(alloc: std.mem.Allocator, canonical_path: []const u8, options: std.Io.Dir.OpenOptions) !std.Io.Dir {
+    return openDirAbsoluteNoFollow(canonical_path, options) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => openDirAbsoluteNoFollowChecked(alloc, canonical_path, options) catch |direct_err| switch (direct_err) {
+            error.OutOfMemory => error.OutOfMemory,
+            // A handle that does not name `canonical_path` fails closed as the walk did.
+            error.HandlePathUnavailable => err,
+            else => direct_err,
+        },
+        else => err,
+    };
+}
+
+/// Opens the directory `canonical_path` in one call, with no symlink followed
+/// on its name. Returns `error.HandlePathUnavailable` when the opened handle
+/// does not name `canonical_path`, such as after a folder on the path became a
+/// symlink. The caller owns the returned directory handle.
+pub fn openDirAbsoluteNoFollowChecked(alloc: std.mem.Allocator, canonical_path: []const u8, options: std.Io.Dir.OpenOptions) !std.Io.Dir {
+    var no_follow = options;
+    no_follow.follow_symlinks = false;
+    var opened = try std.Io.Dir.openDirAbsolute(getIo(), canonical_path, no_follow);
+    errdefer opened.close(getIo());
+    const opened_path = dirRealpathAlloc(alloc, opened, "") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.HandlePathUnavailable,
+    };
+    defer alloc.free(opened_path);
+    if (!try openedHandleNamesPath(alloc, opened_path, canonical_path)) return error.HandlePathUnavailable;
+    return opened;
+}
+
+/// Whether an opened handle's path names the same place as `path`. The handle
+/// path carries the spelling the file system stores; `path` may be logical, so
+/// it is resolved first, and on macOS both sides compare in their stored
+/// spellings.
+pub fn openedHandleNamesPath(alloc: std.mem.Allocator, opened_path: []const u8, path: []const u8) error{OutOfMemory}!bool {
+    if (std.mem.eql(u8, opened_path, path)) return true;
+    const resolved = realpathAlloc(alloc, path) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer alloc.free(resolved);
+    if (std.mem.eql(u8, opened_path, resolved)) return true;
+    const stored = onDiskPathAlloc(alloc, resolved) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer alloc.free(stored);
+    return std.mem.eql(u8, opened_path, stored);
+}
+
 /// Opens an absolute directory path without following any path component.
 /// The caller owns the returned directory handle.
 pub fn openDirAbsoluteNoFollow(path: []const u8, options: std.Io.Dir.OpenOptions) !std.Io.Dir {

@@ -23231,6 +23231,53 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  test.skipIf(ignoresFileModes())(
+    "session/prompt reads the person's own AGENTS.md under a folder it cannot open for reading",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-locked-folder-");
+      const locked = join(root.home, "locked");
+      const profile = join(locked, "holder", "profile");
+      mkdirSync(profile, { recursive: true });
+      const homeRule = "ACP_HOME_RULE_BELOW_LOCKED_FOLDER";
+      writeFileSync(join(profile, "AGENTS.md"), `${homeRule}\n`);
+      // Execute-only: the rule file opens by its absolute name, but the folder
+      // itself cannot be opened for reading, as under a sandbox that grants the
+      // profile path and the folder holding it, but not the folders above them.
+      chmodSync(locked, 0o111);
+      const gateway = startFakeGateway([finalText("locked folder turn complete")]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_HOME: profile },
+        });
+        await startAutoSession(client);
+        const turn = await runPrompt(client, "Fix the typo in notes.txt.", TIMEOUT);
+
+        expect(turn.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(1);
+        const texts: string[] = [];
+        const walk = (value: unknown) => {
+          if (typeof value === "string") texts.push(value);
+          else if (Array.isArray(value)) value.forEach(walk);
+          else if (value && typeof value === "object") Object.values(value).forEach(walk);
+        };
+        walk((JSON.parse(gateway.requests[0]!.body) as { prompt: unknown }).prompt);
+        const promptText = texts.join("\n");
+        expect(promptText).toContain(`<global-rules from="${join(profile, "AGENTS.md")}">`);
+        expect(promptText).toContain(homeRule);
+        expect(promptText).not.toContain("unreadable rule file");
+        expect(client.stderr).toBe("");
+      } finally {
+        chmodSync(locked, 0o755);
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "session/prompt keeps the instructions and carries an edited rule file to the next turn",
     async () => {

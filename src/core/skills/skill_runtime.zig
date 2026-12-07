@@ -605,8 +605,12 @@ fn collectRootFingerprints(
         const root = roots.items[filled];
         const path = try alloc.dupe(u8, root.path);
         errdefer mem_utils.free(alloc, path);
-        var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
+        var dir = openSkillRoot(alloc, root, .{ .iterate = true }, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.SandboxHiddenRoot) {
+                fingerprints[filled] = .{ .path = path, .state = .missing };
+                continue;
+            }
             const missing = (err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root);
             fingerprints[filled] = .{
                 .path = path,
@@ -758,12 +762,52 @@ fn openContainedDir(
     read_authority: []const u8,
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
-    const canonical_path = try io_mod.realpathAlloc(alloc, logical_path);
+    const canonical_path = io_mod.realpathAlloc(alloc, logical_path) catch |err| switch (err) {
+        // A sandbox can grant the final directory while denying the walk
+        // from `/` that realpath performs. Open it in one call, then derive
+        // its canonical path from the handle for the authority check.
+        error.AccessDenied, error.PermissionDenied => return openSingleChecked(alloc, logical_path, read_authority, options),
+        else => return err,
+    };
     defer mem_utils.free(alloc, canonical_path);
+    return openCanonicalDir(alloc, canonical_path, read_authority, options);
+}
+
+fn openCanonicalDir(
+    alloc: Allocator,
+    canonical_path: []const u8,
+    read_authority: []const u8,
+    options: std.Io.Dir.OpenOptions,
+) !std.Io.Dir {
     if (!try canonicalPathHasReadAuthority(alloc, read_authority, canonical_path)) {
         return error.PathOutsideReadAuthority;
     }
-    return io_mod.openDirAbsoluteNoFollow(canonical_path, options);
+    return io_mod.openDirAbsoluteNoFollow(canonical_path, options) catch |err| switch (err) {
+        // The component walk from `/` is denied; a single open of the
+        // granted path is not.
+        error.AccessDenied, error.PermissionDenied => return openSingleChecked(alloc, canonical_path, read_authority, options),
+        else => return err,
+    };
+}
+
+/// Opens a directory in one call, then checks read authority against the
+/// canonical path derived from the handle rather than from a full realpath.
+fn openSingleChecked(
+    alloc: Allocator,
+    path: []const u8,
+    read_authority: []const u8,
+    options: std.Io.Dir.OpenOptions,
+) !std.Io.Dir {
+    var no_follow = options;
+    no_follow.follow_symlinks = false;
+    var opened = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, no_follow);
+    errdefer opened.close(io_mod.getIo());
+    const opened_path = try io_mod.dirRealpathAlloc(alloc, opened, "");
+    defer alloc.free(opened_path);
+    if (!try canonicalPathHasReadAuthority(alloc, read_authority, opened_path)) {
+        return error.PathOutsideReadAuthority;
+    }
+    return opened;
 }
 
 fn pathInsideReadAuthorities(
@@ -902,8 +946,14 @@ fn appendSkillsFromDir(
     canonical_skill_paths: *CanonicalSkillPaths,
     root: SkillRoot,
 ) Allocator.Error!void {
-    var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
+    var dir = openSkillRoot(alloc, root, .{ .iterate = true }, .{}) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.SandboxHiddenRoot) return;
+        // Name the cause for FX_TRACE when the sandbox denies a root; the
+        // diagnostic below still reports it as unreadable.
+        if (err == error.AccessDenied or err == error.PermissionDenied) {
+            debug_trace.logf("skills", "root unavailable cause={s} path=\"{f}\"", .{ @errorName(err), text_utils.terminalSafe(root.path) });
+        }
         if ((err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root)) return;
         if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable, unreadableReason(err));
         return;
@@ -922,25 +972,62 @@ fn appendSkillsFromDir(
     }
 }
 
+const SkillRootOpenHooks = struct {
+    /// Forces the root-anchored walk to report a sandbox denial.
+    walk_error: ?error{PermissionDenied} = null,
+    /// Forces the single absolute open after a denied walk to fail.
+    single_open_error: ?error{FileNotFound} = null,
+};
+
 fn openSkillRoot(
     alloc: Allocator,
     root: SkillRoot,
     options: std.Io.Dir.OpenOptions,
+    hooks: SkillRootOpenHooks,
 ) !std.Io.Dir {
     if (root.root_read_authority) |authority| {
         return openContainedDir(alloc, root.path, authority, options);
     }
-    return io_mod.openDirAbsoluteNoFollow(root.path, options) catch |err| {
-        if (err == error.NotDir) {
-            const stat = std.Io.Dir.cwd().statFile(
-                io_mod.getIo(),
-                root.path,
-                .{ .follow_symlinks = false },
-            ) catch return err;
-            if (stat.kind == .sym_link) return classifyUnfollowedRootSymlink(alloc, root.path);
+    const walk: anyerror!std.Io.Dir = if (hooks.walk_error) |injected|
+        injected
+    else
+        io_mod.openDirAbsoluteNoFollow(root.path, options);
+    return walk catch |err| {
+        // A sandbox hides denied ancestors as FileNotFound before the walk
+        // reaches a root outside the accessible prefix.
+        if (err == error.FileNotFound and try isOutsideAccessiblePrefix(alloc, root.path))
+            return error.SandboxHiddenRoot;
+        if (err == error.NotDir) return classifyRootNotDir(alloc, root.path, err);
+        // A sandbox may deny the component walk from `/` while granting the
+        // directory itself. A single open of the same path is still allowed,
+        // and its handle must name the root as the walk would have opened it.
+        if (err == error.AccessDenied or err == error.PermissionDenied) {
+            const single_open: anyerror!std.Io.Dir = if (hooks.single_open_error) |injected|
+                injected
+            else
+                io_mod.openDirAbsoluteNoFollowChecked(alloc, root.path, options);
+            return single_open catch |open_err| {
+                if (open_err == error.HandlePathUnavailable) return err;
+                if (try isSandboxHiddenRootFailure(alloc, root.path, err, open_err))
+                    return error.SandboxHiddenRoot;
+                if (open_err == error.NotDir) return classifyRootNotDir(alloc, root.path, open_err);
+                return open_err;
+            };
         }
         return err;
     };
+}
+
+/// Classifies `not_dir_err` for a root whose last name is a symlink, without
+/// opening its target; returns the error unchanged otherwise.
+fn classifyRootNotDir(alloc: Allocator, path: []const u8, not_dir_err: anyerror) anyerror {
+    const stat = std.Io.Dir.cwd().statFile(
+        io_mod.getIo(),
+        path,
+        .{ .follow_symlinks = false },
+    ) catch return not_dir_err;
+    if (stat.kind == .sym_link) return classifyUnfollowedRootSymlink(alloc, path);
+    return not_dir_err;
 }
 
 /// Classifies an unfollowed root symlink without opening its target so
@@ -952,28 +1039,211 @@ fn classifyUnfollowedRootSymlink(alloc: Allocator, path: []const u8) anyerror {
     return error.PathOutsideReadAuthority;
 }
 
+/// `getcwd(3)` reads the kernel's cwd without walking ancestors, which a
+/// sandbox may deny even when the workspace itself is granted.
+fn cwdPathAlloc(alloc: Allocator) ![]u8 {
+    var buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+    const ptr = std.c.getcwd(&buf, buf.len + 1) orelse return error.FileNotFound;
+    const zptr: [*:0]u8 = @ptrCast(ptr);
+    return alloc.dupe(u8, std.mem.span(zptr));
+}
+
+/// Relative path from cwd (possibly starting with `..`) for paths under cwd
+/// or its parent, the usual granted workspace root. Returns null for paths
+/// outside both, which cannot be checked without walking denied ancestors.
+fn cwdRelativePathAlloc(alloc: Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
+    const cwd_path = cwdPathAlloc(alloc) catch return null;
+    defer alloc.free(cwd_path);
+    if (pathing.pathInside(cwd_path, path)) {
+        const relative = std.mem.trimStart(u8, path[cwd_path.len..], "/");
+        if (relative.len == 0) return @as(?[]u8, try alloc.dupe(u8, "."));
+        return @as(?[]u8, try alloc.dupe(u8, relative));
+    }
+    if (std.Io.Dir.path.dirname(cwd_path)) |parent| {
+        if (pathing.pathInside(parent, path)) {
+            const suffix = std.mem.trimStart(u8, path[parent.len..], "/");
+            if (suffix.len == 0) return @as(?[]u8, try alloc.dupe(u8, ".."));
+            return @as(?[]u8, try std.Io.Dir.path.join(alloc, &.{ "..", suffix }));
+        }
+    }
+    return null;
+}
+
+/// Whether a root under the accessible cwd prefix is missing, checked without
+/// walking denied ancestors. Returns null when the path is outside that prefix.
+fn cwdRelativeMissing(alloc: Allocator, path: []const u8) error{OutOfMemory}!?bool {
+    const relative = (try cwdRelativePathAlloc(alloc, path)) orelse return null;
+    defer alloc.free(relative);
+    var dir = std.Io.Dir.cwd().openDir(io_mod.getIo(), ".", .{ .follow_symlinks = false }) catch return false;
+    defer dir.close(io_mod.getIo());
+    var components = std.Io.Dir.path.componentIterator(relative);
+    var component = components.next() orelse return false;
+    while (true) {
+        if (std.mem.eql(u8, component.name, ".")) {
+            component = components.next() orelse return false;
+            continue;
+        }
+        if (std.mem.eql(u8, component.name, "..")) {
+            const parent = dir.openDir(io_mod.getIo(), "..", .{ .follow_symlinks = false }) catch return false;
+            dir.close(io_mod.getIo());
+            dir = parent;
+            component = components.next() orelse return false;
+            continue;
+        }
+        const stat = dir.statFile(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
+            return err == error.FileNotFound or err == error.NotDir;
+        };
+        if (stat.kind == .sym_link) return false;
+        const next_component = components.next() orelse return false;
+        if (stat.kind != .directory) return false;
+        const next_dir = dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false;
+        dir.close(io_mod.getIo());
+        dir = next_dir;
+        component = next_component;
+    }
+}
+
+/// A sandbox can hide roots outside the accessible prefix as `FileNotFound`
+/// after denying the ancestor walk from `/`. Those roots are unavailable, not
+/// broken symlinks, so discovery must not report them as inventory warnings.
+fn isOutsideAccessiblePrefix(alloc: Allocator, path: []const u8) error{OutOfMemory}!bool {
+    const relative = (try cwdRelativePathAlloc(alloc, path)) orelse return true;
+    alloc.free(relative);
+    return false;
+}
+
+fn isSandboxHiddenRootFailure(alloc: Allocator, path: []const u8, walk_err: anyerror, open_err: anyerror) error{OutOfMemory}!bool {
+    if (walk_err != error.AccessDenied and walk_err != error.PermissionDenied) return false;
+    if (open_err != error.FileNotFound and open_err != error.NotDir) return false;
+    return isOutsideAccessiblePrefix(alloc, path);
+}
+
+test "openSkillRoot treats sandbox-hidden ancestor roots as absent instead of broken symlinks" {
+    const alloc = std.testing.allocator;
+    const cwd_path = try cwdPathAlloc(alloc);
+    defer alloc.free(cwd_path);
+    const parent = std.Io.Dir.path.dirname(cwd_path) orelse return error.SkipZigTest;
+    const grandparent = std.Io.Dir.path.dirname(parent) orelse return error.SkipZigTest;
+    const hidden_path = try std.Io.Dir.path.join(alloc, &.{ grandparent, ".agents", "skills" });
+    defer alloc.free(hidden_path);
+    try std.testing.expect((try cwdRelativePathAlloc(alloc, hidden_path)) == null);
+    const hidden_root = SkillRoot{
+        .path = hidden_path,
+        .source = .global_agents,
+        .root_read_authority = null,
+        .read_authority = null,
+    };
+    try std.testing.expectError(
+        error.SandboxHiddenRoot,
+        openSkillRoot(alloc, hidden_root, .{ .iterate = true }, .{
+            .walk_error = error.PermissionDenied,
+            .single_open_error = error.FileNotFound,
+        }),
+    );
+
+    // Roots under the granted cwd prefix stay verifiable and keep diagnostics.
+    const reachable_path = try std.Io.Dir.path.join(alloc, &.{ parent, ".agents", "skills" });
+    defer alloc.free(reachable_path);
+    const reachable_root = SkillRoot{
+        .path = reachable_path,
+        .source = .global_agents,
+        .root_read_authority = null,
+        .read_authority = null,
+    };
+    try std.testing.expectError(
+        error.FileNotFound,
+        openSkillRoot(alloc, reachable_root, .{ .iterate = true }, .{
+            .walk_error = error.PermissionDenied,
+            .single_open_error = error.FileNotFound,
+        }),
+    );
+    try std.testing.expectEqual(true, (try cwdRelativeMissing(alloc, reachable_path)).?);
+}
+
+test "cwdRelativeMissing keeps a root that exists but is not a directory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "file-root", "not a directory\n");
+    try tmp.dir.createDirPath(io_mod.getIo(), "links");
+    try createTempSymlinkOrSkip(&tmp, "missing-target", "links/dangling-root");
+    const file_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "file-root");
+    defer alloc.free(file_path);
+    const links = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "links");
+    defer alloc.free(links);
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ links, "dangling-root" });
+    defer alloc.free(dangling_path);
+    try std.testing.expectEqual(false, (try cwdRelativeMissing(alloc, file_path)).?);
+    try std.testing.expectEqual(false, (try cwdRelativeMissing(alloc, dangling_path)).?);
+}
+
+test "loadKnownSkill opens a skill under a folder it cannot open for reading" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(
+        &tmp,
+        "home/exec/skill/SKILL.md",
+        "---\nname: exec-skill\ndescription: below an unopenable folder\n---\n\nBODY\n",
+    );
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/exec/skill");
+    defer alloc.free(skill_path);
+    const exec_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/exec");
+    defer alloc.free(exec_dir);
+    // Execute-only: the skill folder opens by name, but no component walk can
+    // open the folder above it for reading.
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+    const previous = Skill{
+        .name = "exec-skill",
+        .description = "below an unopenable folder",
+        .path = skill_path,
+        .source = .global_fx,
+    };
+    const loaded = (try loadKnownSkill(alloc, previous)) orelse return error.TestExpectedSkill;
+    defer freeSkill(alloc, loaded);
+    try std.testing.expectEqualStrings("exec-skill", loaded.name);
+}
+
 fn rootPathIsMissing(alloc: Allocator, root: SkillRoot) error{OutOfMemory}!bool {
     const path = root.path;
     if (!std.Io.Dir.path.isAbsolute(path)) return false;
     var components = std.Io.Dir.path.componentIterator(path);
     const fs_root = components.root() orelse return false;
     var component = components.next() orelse return false;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), fs_root, .{}) catch return false;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), fs_root, .{}) catch |err| {
+        if (err == error.AccessDenied or err == error.PermissionDenied)
+            return (try cwdRelativeMissing(alloc, path)) orelse true;
+        return false;
+    };
     defer dir.close(io_mod.getIo());
 
     while (true) {
         if (std.mem.eql(u8, component.name, ".") or std.mem.eql(u8, component.name, "..")) return false;
         const stat = dir.statFile(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
-            return err == error.FileNotFound;
+            if (err == error.FileNotFound) return true;
+            if (err == error.AccessDenied or err == error.PermissionDenied)
+                return (try cwdRelativeMissing(alloc, path)) orelse true;
+            return false;
         };
         const next_component = components.next() orelse return false;
         const next_dir = switch (stat.kind) {
-            .directory => dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false,
+            .directory => dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
+                if (err == error.AccessDenied or err == error.PermissionDenied)
+                    return (try cwdRelativeMissing(alloc, path)) orelse true;
+                return false;
+            },
             .sym_link => blk: {
                 const authority = root.root_read_authority orelse return false;
                 const prefix = component.path;
                 break :blk openContainedDir(alloc, prefix, authority, .{}) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.AccessDenied or err == error.PermissionDenied)
+                        return (try cwdRelativeMissing(alloc, path)) orelse true;
                     return false;
                 };
             },
@@ -1219,9 +1489,23 @@ fn inspectSkillCandidateFile(
     return .{ .valid = .{ .content = content, .metadata = metadata } };
 }
 
+const SkillCandidateOpenOptions = struct {
+    /// Forces the root-anchored parent walk to report `PermissionDenied`, as a
+    /// sandbox does when it grants the catalog path but not its ancestors.
+    walk_error: ?error{PermissionDenied} = null,
+};
+
 /// Opens and validates the exact advertised candidate without rescanning skill roots.
 /// The caller must deinitialize a `.current` candidate.
 pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMemory}!SkillCandidateOpenResult {
+    return openValidatedSkillCandidateWith(alloc, skill, .{});
+}
+
+fn openValidatedSkillCandidateWith(
+    alloc: Allocator,
+    skill: Skill,
+    options: SkillCandidateOpenOptions,
+) error{OutOfMemory}!SkillCandidateOpenResult {
     const candidate_name = std.Io.Dir.path.basename(skill.path);
     if (candidate_name.len == 0) return .{ .skipped = .unreadable };
 
@@ -1232,16 +1516,25 @@ pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMe
         };
     } else strict: {
         const parent_path = std.Io.Dir.path.dirname(skill.path) orelse return .{ .skipped = .unreadable };
-        var parent_dir = if (skill.root_read_authority) |root_authority|
-            openContainedDir(alloc, parent_path, root_authority, .{}) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
-            }
+        const walk: anyerror!std.Io.Dir = if (options.walk_error) |injected|
+            injected
+        else if (skill.root_read_authority) |root_authority|
+            openContainedDir(alloc, parent_path, root_authority, .{})
         else
-            io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch |err| {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
-            };
+            io_mod.openDirAbsoluteNoFollow(parent_path, .{});
+        var parent_dir = walk catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return .missing,
+            error.AccessDenied, error.PermissionDenied =>
+            // A sandbox can grant the catalog path while denying the walk from `/`.
+            // Discovery canonicalized it, so open the parent in one call, check the
+            // opened handle still names it, then refuse a symlink at the final component.
+            io_mod.openDirAbsoluteNoFollowChecked(alloc, parent_path, .{}) catch |open_err| {
+                if (open_err == error.OutOfMemory) return error.OutOfMemory;
+                return .{ .skipped = .unreadable };
+            },
+            else => return .{ .skipped = .unreadable },
+        };
         defer parent_dir.close(io_mod.getIo());
         break :strict parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1284,6 +1577,35 @@ pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMe
         .unreadable => .{ .skipped = .unreadable },
         .oversized => .{ .skipped = .oversized },
     };
+}
+
+test "openValidatedSkillCandidate reopens a catalog skill when a sandbox denies the root walk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/sandboxed/SKILL.md",
+        "---\nname: sandboxed\ndescription: sandbox path\n---\n\nSANDBOXED_BODY\n",
+    );
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills/sandboxed");
+    defer alloc.free(skill_path);
+    const skill = Skill{
+        .name = "sandboxed",
+        .description = "sandbox path",
+        .path = skill_path,
+        .source = .global_fx,
+    };
+
+    var candidate = switch (try openValidatedSkillCandidateWith(alloc, skill, .{ .walk_error = error.PermissionDenied })) {
+        .current => |current| current,
+        .missing, .name_mismatch, .skipped => return error.TestExpectedCurrentSkill,
+    };
+    defer candidate.deinit();
+    const body = try io_mod.readFileToEnd(alloc, candidate.skillFile(), 4096);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "SANDBOXED_BODY") != null);
 }
 
 fn appendSkillDiagnostic(
@@ -1908,7 +2230,10 @@ fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
         var parent_dir = openContainedDir(alloc, parent_path, root_authority, .{}) catch return null;
         defer parent_dir.close(io_mod.getIo());
         break :blk parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch return null;
-    } else io_mod.openDirAbsoluteNoFollow(previous.path, .{}) catch return null;
+    } else io_mod.openCanonicalDirNoFollow(alloc, previous.path, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer candidate_dir.close(io_mod.getIo());
     var file = switch (try openPrimarySkillFile(
         alloc,
@@ -2673,6 +2998,9 @@ pub const Runtime = struct {
     /// differs. On failure the task and the active catalog are unchanged.
     fn takeRefreshResult(self: *Runtime, alloc: Allocator, task: *CatalogRefreshTask) Allocator.Error!RefreshCompletion {
         if (task.failure != null) {
+            // Name the cause for `FX_TRACE`: a prompt's generic
+            // `SkillCatalogRefreshFailed` says nothing on its own.
+            debug_trace.logf("skills", "refresh failed err={s}", .{@errorName(task.failure.?)});
             self.newest_failed_generation = @max(self.newest_failed_generation orelse 0, task.generation);
             return .failed;
         }
@@ -6745,7 +7073,7 @@ test "linked metadata reauthorizes a target changed after preflight" {
     defer alloc.free(workspace_root);
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked-leaf" });
     defer alloc.free(candidate_path);
-    var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
+    var candidate_dir = try io_mod.openCanonicalDirNoFollow(alloc, candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
     var retarget = Retarget{ .dir = tmp.dir };
 
@@ -6819,7 +7147,7 @@ test "linked metadata and resources stay on the opened candidate after rebinding
     defer alloc.free(workspace_root);
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked" });
     defer alloc.free(candidate_path);
-    var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
+    var candidate_dir = try io_mod.openCanonicalDirNoFollow(alloc, candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
     var replace = ReplaceCandidate{ .dir = tmp.dir };
 
@@ -6872,7 +7200,7 @@ test "linked metadata outside authority is rejected before descriptor open" {
     defer alloc.free(workspace_root);
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked-leaf" });
     defer alloc.free(candidate_path);
-    var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
+    var candidate_dir = try io_mod.openCanonicalDirNoFollow(alloc, candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
     var mark = MarkOpen{};
 
@@ -6934,7 +7262,7 @@ test "linked metadata FIFO is rejected before descriptor open" {
     const fifo_path_z = try std.mem.printSentinel(&fifo_path_buf, "{s}", .{fifo_path}, 0);
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/fifo" });
     defer alloc.free(candidate_path);
-    var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
+    var candidate_dir = try io_mod.openCanonicalDirNoFollow(alloc, candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
     var mark = MarkOpen{};
     var writer = BlockedWriter{ .path = fifo_path_z };

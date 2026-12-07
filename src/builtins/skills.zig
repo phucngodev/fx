@@ -364,7 +364,9 @@ const CloneTempDir = struct {
         const path = blk: {
             defer alloc.free(base);
             // Opened without .iterate (O_PATH on Linux); only valid as a dirfd for *at operations.
-            parent = io_mod.openDirAbsoluteNoFollow(base, .{}) catch |err| {
+            // A sandbox may deny opening the folders above `base` for reading,
+            // while the folder itself opens by name.
+            parent = io_mod.openCanonicalDirNoFollow(alloc, base, .{}) catch |err| {
                 logCloneTempDirFailed("open", err, base);
                 return err;
             };

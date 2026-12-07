@@ -588,14 +588,19 @@ fn openContainedContextFile(
 
     // Walk every parent directory component and open the final entry without
     // following symlinks so a post-scan swap cannot escape containment and
-    // hardlinks do not depend on reverse path lookups.
+    // hardlinks do not depend on reverse path lookups. A sandbox may deny that
+    // walk while granting the parent; the helper then opens it in one checked call.
     const parent_path = std.Io.Dir.path.dirname(resolved) orelse return .{ .err = .unreadable };
     const base_name = std.Io.Dir.path.basename(resolved);
     if (base_name.len == 0 or std.mem.eql(u8, base_name, ".") or std.mem.eql(u8, base_name, "..")) {
         return .{ .err = .unreadable };
     }
     const io = io_mod.getIo();
-    var parent_dir = io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch return .{ .err = .unreadable };
+    // A sandbox may refuse the walk from `/` while granting the parent itself.
+    var parent_dir = io_mod.openCanonicalDirNoFollow(arena, parent_path, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .err = .unreadable },
+    };
     defer parent_dir.close(io);
     const file = io_mod.openExistingReadOnlyRegularFile(parent_dir, base_name, .no_follow) catch return .{ .err = .unreadable };
     return .{ .file = file };
@@ -1323,6 +1328,35 @@ test "context_lines shows the lines around a match in a workspace symlink to a r
             "  3- three\n",
         result.body,
     );
+}
+
+test "context lines read a file below a folder the walk cannot open for reading" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTempFile(alloc, &tmp, "home/exec/work/match.txt", "one\nneedle\nthree\n");
+    defer alloc.free(path);
+    const exec_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/exec");
+    defer alloc.free(exec_dir);
+    // Execute-only: the file and its own folder open by name, but no ancestor
+    // walk can open this folder for reading.
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/exec/work");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const matches = [_]grep_search.Match{.{ .absolute_path = path, .line_number = 2, .line = "needle" }};
+    const stream = try streamGroupContext(arena_state.allocator(), &out, workspace, workspace, &matches, 1, 2000, null, true);
+    try std.testing.expectEqual(ContextStatus.ok, stream.status);
+    try std.testing.expectEqualStrings("  1- one\n  2: needle\n  3- three\n", out.written());
 }
 
 test "a symlink to a FIFO gives no context lines and does not hang" {

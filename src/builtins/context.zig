@@ -1676,13 +1676,47 @@ fn classifyHostRule(file: context_contract.InstructionFile, limit: context_limit
     return ruleBody(file.bytes, observed_bytes, limit, content_sha256);
 }
 
-fn openCanonicalRegularFile(canonical_target: []const u8) !std.Io.File {
+/// `canonical_target`, a path with no symlink on it, opened without following
+/// a symlink on its name. The component walk refuses a folder swapped for a
+/// link while the file opens, but an OS sandbox may refuse to open a folder
+/// above the granted path for reading. Then the file opens by its absolute
+/// name, and the opened handle's own path must still be `canonical_target`.
+fn openCanonicalRegularFile(arena: Allocator, canonical_target: []const u8) !std.Io.File {
     const target_parent = std.Io.Dir.path.dirname(canonical_target) orelse return error.BadPathName;
     const target_name = std.Io.Dir.path.basename(canonical_target);
     if (target_name.len == 0) return error.BadPathName;
+    return openWalkedRegularFile(target_parent, target_name) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => openAbsoluteRegularFile(arena, canonical_target) catch |direct_err| switch (direct_err) {
+            error.OutOfMemory => error.OutOfMemory,
+            // A handle that does not name `canonical_target` fails closed as the walk did.
+            error.HandlePathUnavailable => err,
+            else => direct_err,
+        },
+        else => err,
+    };
+}
+
+/// Opens the rule file through its parent folder, which every component on
+/// the path must open without following a symlink. The caller owns the file.
+fn openWalkedRegularFile(target_parent: []const u8, target_name: []const u8) !std.Io.File {
     var parent_dir = try io_mod.openDirAbsoluteNoFollow(target_parent, .{});
     defer parent_dir.close(io_mod.getIo());
     return io_mod.openExistingReadOnlyRegularFile(parent_dir, target_name, .no_follow);
+}
+
+/// Opens `canonical_target` by its absolute name, with no symlink followed on
+/// its final name. Returns `error.HandlePathUnavailable` when the opened
+/// handle does not name `canonical_target`, such as after a folder on the path
+/// became a symlink.
+fn openAbsoluteRegularFile(arena: Allocator, canonical_target: []const u8) !std.Io.File {
+    const file = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), canonical_target, .no_follow);
+    errdefer file.close(io_mod.getIo());
+    const opened_path = io_mod.openedFilePathAlloc(arena, file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.HandlePathUnavailable,
+    };
+    if (!try io_mod.openedHandleNamesPath(arena, opened_path, canonical_target)) return error.HandlePathUnavailable;
+    return file;
 }
 
 fn loadFilesystemRule(
@@ -1733,7 +1767,7 @@ fn loadFilesystemRuleWithPolicy(
         };
         if (read_policy != null and !readPolicyAllows(read_policy, canonical_target)) return .denied;
 
-        break :blk openCanonicalRegularFile(canonical_target) catch {
+        break :blk openCanonicalRegularFile(arena, canonical_target) catch {
             return .{ .omitted = .symlink };
         };
     } else blk: {
@@ -1754,7 +1788,7 @@ fn loadFilesystemRuleWithPolicy(
             try std.Io.Dir.path.join(arena, &.{ canonical_parent, std.Io.Dir.path.basename(path) });
         if (read_policy != null and !std.mem.eql(u8, canonical_target, path) and
             !readPolicyAllows(read_policy, canonical_target)) return .denied;
-        break :blk openCanonicalRegularFile(canonical_target) catch |err| {
+        break :blk openCanonicalRegularFile(arena, canonical_target) catch |err| {
             return switch (err) {
                 error.FileNotFound, error.NotDir => .missing,
                 error.DurablePathUnsafe => .{ .omitted = .non_regular },
@@ -2514,6 +2548,35 @@ test "rule loader classifies bodies blanks oversized non-regular and symlink fil
     defer alloc.free(linked_path);
     switch (try loadFilesystemRule(arena, linked_path, rule_limit, null, null)) {
         .body => |body| try std.testing.expectEqualStrings("contained linked instructions", body.text),
+        else => return error.TestExpectedEqual,
+    }
+}
+
+test "rule loader reads a rule file below a folder it cannot open for reading" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_limit = (context_limits.Values{}).project_instruction_file_bytes;
+
+    try writeTestFile(tmp.dir, "exec_only/AGENTS.md", "RULE BELOW EXEC-ONLY FOLDER");
+    const exec_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "exec_only");
+    defer alloc.free(exec_dir);
+    // A folder lets the leaf open by name with execute permission alone, but the
+    // component walk cannot open the folder itself without read permission.
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+    const rules = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "AGENTS.md" });
+    defer alloc.free(rules);
+    switch (try loadFilesystemRule(arena, rules, rule_limit, null, null)) {
+        .body => |body| try std.testing.expectEqualStrings("RULE BELOW EXEC-ONLY FOLDER", body.text),
         else => return error.TestExpectedEqual,
     }
 }

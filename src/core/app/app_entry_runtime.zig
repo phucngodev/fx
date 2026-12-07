@@ -325,6 +325,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     };
     // Bind pointers and hooks that wait for the app's final address.
     if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit(&app.main_agent);
+    if (@hasDecl(App, "configureCodeCde")) app.configureCodeCde();
     var app_needs_deinit = true;
     defer if (app_needs_deinit) {
         if (comptime cooperative) {

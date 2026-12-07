@@ -17,7 +17,10 @@ pub fn read(
     defer if (git_dir) |path| alloc.free(path);
     const path = git_dir orelse return null;
 
-    var dir = io_mod.openDirAbsoluteNoFollow(path, .{}) catch return null;
+    var dir = io_mod.openCanonicalDirNoFollow(alloc, path, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer dir.close(io_mod.getIo());
     var head_file = io_mod.openExistingReadOnlyRegularFile(
         dir,
@@ -60,8 +63,9 @@ fn resolveGitDir(
     cwd: []const u8,
 ) error{OutOfMemory}!?[]u8 {
     const found = try repo_root.find(alloc, cwd) orelse return null;
-    var dir = io_mod.openDirAbsoluteNoFollow(found.git_dir, .{}) catch {
+    var dir = io_mod.openCanonicalDirNoFollow(alloc, found.git_dir, .{}) catch |err| {
         alloc.free(found.git_dir);
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         return null;
     };
     dir.close(io_mod.getIo());
@@ -127,6 +131,29 @@ test "current branch follows a linked worktree gitdir file" {
     const branch = (try read(alloc, cwd)) orelse return error.TestExpectedEqual;
     defer alloc.free(branch);
     try std.testing.expectEqualStrings("worktree-branch", branch);
+}
+
+test "current branch reads a repository below a folder the walk cannot open for reading" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "home/exec/repo/.git/HEAD", "ref: refs/heads/exec-branch\n");
+    const exec_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/exec");
+    defer alloc.free(exec_dir);
+    // Execute-only: the repository and its .git folder open by name, but no
+    // ancestor walk can open this folder for reading.
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/exec/repo");
+    defer alloc.free(cwd);
+
+    const branch = (try read(alloc, cwd)) orelse return error.TestExpectedEqual;
+    defer alloc.free(branch);
+    try std.testing.expectEqualStrings("exec-branch", branch);
 }
 
 test "current branch rejects missing detached malformed oversized and symlinked metadata" {
