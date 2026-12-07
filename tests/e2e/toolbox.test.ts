@@ -359,6 +359,28 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("a toolbox open recovers a skill name from leaked argument markup", async () => {
+    const root = createRoot();
+    // A model leaked its own argument tags into the open target.
+    const active = start([
+      fakeGatewayToolCall("open_leaked", "toolbox", {
+        open: "skill</arg_key:ab><arg_value:ab>demo-review",
+        kind: "skill",
+      }),
+      fakeGatewayFinalText("TOOLBOX_LEAKED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Review this change."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(2);
+    expect(toolResultText(body(raws[1]!), "open_leaked")).toContain("TOOLBOX_SKILL_BODY");
+    expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
   test("toolbox opens a built-in tool behind it and returns its definition", async () => {
     const root = createRoot();
     const active = start([

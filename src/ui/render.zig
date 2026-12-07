@@ -11,6 +11,7 @@ const shared_theme = @import("../core/shared/theme.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
+const token_speed = @import("../core/output/token_speed.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
 
 pub const TerminalRgb = user_message_card.Rgb;
@@ -377,6 +378,8 @@ pub const StatuslineItems = struct {
     context_total: ?u32 = null,
     session_title: ?[]const u8 = null,
     routed_model: ?[]const u8 = null,
+    /// Output tokens per second from the current or last model response.
+    output_tps: ?f64 = null,
 };
 
 /// Cell budget for the session title segment. The title is capped at 8 words
@@ -594,6 +597,10 @@ fn appendSessionStatusSegments(
         appendStatusSegment(out, end, marker);
     } else if (fast_indicator_active) {
         appendStatusSegment(out, end, fast_marker);
+    }
+    if (statusline.output_tps) |tps| {
+        var tps_buf: [48]u8 = undefined;
+        appendStatusSegment(out, end, token_speed.formatLabel(&tps_buf, tps));
     }
     if (statusline.session_title) |title| {
         appendStatusSegment(out, end, display_width.prefixByWidth(title, max_session_title_cells));
@@ -1549,6 +1556,28 @@ test "buildSessionStatusLine reuses model effort and context formatting" {
         &buf,
     );
     try std.testing.expectEqualStrings("gemini-3.8-flash · high · 12k/100k 12%", line);
+}
+
+test "buildSessionStatusLine shows output tokens per second when measured" {
+    var buf: [128]u8 = undefined;
+    const line = buildSessionStatusLine(
+        "google/gemini-3.8-flash",
+        types.ReasoningEffort.auto,
+        false,
+        .{ .output_tps = 45.24 },
+        100,
+        &buf,
+    );
+    try std.testing.expectEqualStrings("gemini-3.8-flash · 45.2 tok/s", line);
+    const empty = buildSessionStatusLine(
+        "google/gemini-3.8-flash",
+        types.ReasoningEffort.auto,
+        false,
+        .{},
+        100,
+        &buf,
+    );
+    try std.testing.expectEqualStrings("gemini-3.8-flash", empty);
 }
 
 test "buildSessionStatusLine cuts at the Ultrafast marker without leaving its color open" {

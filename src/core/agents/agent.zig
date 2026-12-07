@@ -9,6 +9,7 @@ const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
+const token_speed = @import("../output/token_speed.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -147,6 +148,9 @@ pub const Agent = struct {
     /// adds no line of its own that only repeats it. Worker thread only.
     turn_failure_told: bool = false,
     stream: types.StreamState = .{},
+    /// Live and frozen output token speed for the status line. Updated on the
+    /// main loop from turn token updates, never persisted.
+    output_speed: token_speed.Engine = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
     /// True while draining committed assistant events released from the

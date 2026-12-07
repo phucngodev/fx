@@ -60,6 +60,10 @@ pub const Error = error{
     UnexpectedToolCall,
     InvalidChunk,
     MalformedChatCompletionsChunk,
+    /// A later chunk contradicted an identity the reply already set. The
+    /// reply never finished, so `src/gateway/client.zig` resends it as an
+    /// unreadable reply instead of ending the turn: a proxy that blocks or
+    /// fails over mid-stream does exactly this.
     ConflictingIdentity,
     InvalidFinishReason,
     InconsistentFinishReason,
@@ -1091,8 +1095,21 @@ pub const Reducer = struct {
         const choices = choices_value.array.items;
         if (choices.len > 1) return error.InvalidChunk;
         if (choices.len == 0) {
-            if (self.phase != .finished) return error.InvalidChunk;
-            try self.accept_usage(non_null(root, "usage") orelse return error.InvalidChunk, true);
+            const usage = non_null(root, "usage");
+            if (self.phase != .finished) {
+                // Some servers open a reply with a metadata-only chunk, or a
+                // keep-alive, before the first choice. It carries no content,
+                // so it is ignored. A usage count before the finished choice
+                // would assert final numbers early, so it is still refused.
+                if (usage == null) return .{};
+                return error.InvalidChunk;
+            }
+            // Some servers send an empty-choices chunk with an explicit null
+            // usage after the finished choice, before the real usage trailer.
+            // It carries no count, so it is a no-op like the pre-finish one;
+            // an omitted usage is still refused like any other trailer.
+            const usage_field = root.get("usage") orelse return error.InvalidChunk;
+            if (usage_field != .null) try self.accept_usage(usage_field, true);
             return .{};
         }
         const choice = try object(choices[0]);
@@ -1723,6 +1740,32 @@ fn test_finish(reducer: *Reducer, terminal: []const u8) Error!stream_provider.Re
     try test_accept(reducer, terminal);
     try test_accept(reducer, "[DONE]");
     return reducer.finish(false);
+}
+
+test "an empty choices chunk before the finished choice is ignored unless it carries usage" {
+    const alloc = std.testing.allocator;
+    var reducer = try Reducer.init(alloc, test_request(), .{});
+    defer reducer.deinit();
+    try test_accept(&reducer, "{\"choices\":[]}");
+    try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}");
+    var result = try test_finish(&reducer, test_stop);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+
+    var early = try Reducer.init(alloc, test_request(), .{});
+    defer early.deinit();
+    try std.testing.expectError(error.InvalidChunk, early.accept("{\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0,\"total_tokens\":1}}", false));
+
+    // A finished reply followed by an empty-choices chunk that carries an
+    // explicit null usage is a no-op trailer, not a missing usage count.
+    var trailer = try Reducer.init(alloc, test_request(), .{});
+    defer trailer.deinit();
+    try test_accept(&trailer, test_stop);
+    try test_accept(&trailer, "{\"choices\":[],\"usage\":null}");
+    try test_accept(&trailer, "[DONE]");
+    var finished = try trailer.finish(false);
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(null, finished.completed.completion.usage.input_tokens);
 }
 
 test "chat completions reasoning fields survive a completed response" {

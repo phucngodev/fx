@@ -18,6 +18,7 @@ const skill_invocation = @import("../skills/skill_invocation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
+const tool_open_target = @import("tool_open_target.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const build_options = @import("build_options");
 
@@ -93,7 +94,8 @@ pub fn entryKind(call: core_types.ToolCall) ?Kind {
 pub fn openKind(args: std.json.ObjectMap, known: ?Kind, registry: ?tool_dispatch.Registry) ?Kind {
     if (tool_args.optionalStringArg(args, "kind")) |kind| return std.meta.stringToEnum(Kind, kind);
     if (known) |kind| return kind;
-    const target = tool_args.optionalStringArg(args, "open") orelse return null;
+    const raw_target = tool_args.optionalStringArg(args, "open") orelse return null;
+    const target = tool_open_target.recover(raw_target) orelse raw_target;
     if (args.get("resource") != null or args.get("offset") != null or std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target)) return .skill;
     if (core_types.isMcpToolName(target)) return .tool;
     if (registry) |tools| if (tools.lookup(target) != null) return .tool;
@@ -164,7 +166,7 @@ pub fn lookupOf(
     if (parsed.object.get("search") != null) return .{ .permission = "capability_search", .target = "*" };
     const opened = parsed.object.get("open") orelse return null;
     if (opened != .string or opened.string.len == 0) return null;
-    const target = opened.string;
+    const target = tool_open_target.recover(opened.string) orelse opened.string;
     const kind: ?Kind = if (parsed.object.get("kind")) |value|
         if (value == .string) std.meta.stringToEnum(Kind, value.string) else null
     else
@@ -373,8 +375,10 @@ pub fn mcpToolTarget(arena: Allocator, name: []const u8, arguments_json: ?[]cons
     };
     if (parsed != .object) return null;
     const target = parsed.object.get("open") orelse return null;
-    if (target != .string or !core_types.isMcpToolName(target.string)) return null;
-    return target.string;
+    if (target != .string) return null;
+    const opened_name = tool_open_target.recover(target.string) orelse target.string;
+    if (!core_types.isMcpToolName(opened_name)) return null;
+    return opened_name;
 }
 
 test "the MCP tool a call runs is its own name or the one its toolbox run carries" {
@@ -399,6 +403,19 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
     try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, tool_name, "{\"open\":\"mcp_slack_read_thread\"}")).?);
     try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, "mcp_slack_read_thread", null)).?);
     try std.testing.expect(try mcpToolTarget(a, tool_name, "{\"open\":\"demo-review\"}") == null);
+}
+
+test "permission lookup and title recovery agree on a leaked open target" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const args = "{\"open\":\"skill</arg_key:6124c78e><arg_value:6124c78e>sync-fork\",\"kind\":\"skill\"}";
+    const call: core_types.ToolCall = .{ .id = "t", .name = tool_name, .arguments_json = args };
+    const parsed = std.json.parseFromSlice(std.json.Value, a, args, .{}) catch return error.TestUnexpectedResult;
+    const lookup = (try lookupOf(a, call, null, &.{}, .{})).?;
+    try std.testing.expectEqualStrings("skill", lookup.permission);
+    try std.testing.expectEqualStrings("sync-fork", lookup.target);
+    try std.testing.expectEqual(Kind.skill, openKind(parsed.value.object, null, null).?);
 }
 
 /// The call a `toolbox {run}` of a built-in tool shows as on its rows: the

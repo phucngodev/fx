@@ -1612,7 +1612,40 @@ pub fn SubmitRuntime(comptime App: type) type {
                 });
                 return;
             }
-            switch (try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{})) {
+            _ = try submitPromptOnScreen(app, text);
+        }
+
+        /// Sends an expanded custom command as the next prompt on the screen
+        /// the person is on, including a subagent's screen.
+        pub fn submitCommandPrompt(app: *App, text: []const u8) !void {
+            const own_turn = if (comptime @hasDecl(App, "prepareSubagentOnScreen"))
+                app.prepareSubagentOnScreen(agents.screenAgentOf(app)) catch |err| {
+                    debug_trace.logf("host", "own turn refused agent={s} reason={s}", .{ app.screenAgentId(), @errorName(err) });
+                    var name_buf: [32]u8 = undefined;
+                    var body_buf: [160]u8 = undefined;
+                    const home = homeHint(app, &name_buf);
+                    try app.writeDomainNotice(.{
+                        .topic = "subagent",
+                        .tone = .@"error",
+                        .body = if (err == error.OneOffChild)
+                            std.mem.print(&body_buf, "This subagent ran a single task and can't take messages. Press {s} and pick {s} to go back.", .{ home.key, home.name }) catch
+                                "This subagent ran a single task and can't take messages."
+                        else
+                            "This subagent can't take a message right now, so your message wasn't sent.",
+                    }, true);
+                    return;
+                }
+            else
+                false;
+            const admission = try submitPromptOnScreen(app, text);
+            if (own_turn and !admission.refused()) {
+                app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
+            }
+        }
+
+        fn submitPromptOnScreen(app: *App, text: []const u8) !PromptAdmission {
+            const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{});
+            switch (admission) {
                 .pending, .held, .enqueued => {},
                 .held_list_full => try writeHeldListFullNotice(app, "was not sent. Run the command again to retry."),
                 .rejected => try app.writeDomainNotice(.{
@@ -1621,6 +1654,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     .body = "Your message wasn't sent. Run the command again to retry.",
                 }, true),
             }
+            return admission;
         }
 
         /// Whether the composer holds exactly `/quit` (or an alias of it),

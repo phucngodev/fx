@@ -12,6 +12,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const child_env = @import("../child_env/child_env.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
+const tool_open_target = @import("tool_open_target.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -1027,7 +1028,8 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
 /// a skill by its folder, its SKILL.md, or a `skill:` location, as the skill
 /// tool's rows did, and the value itself otherwise. Null for a value of only
 /// spaces, which names nothing.
-fn openLabel(value: []const u8) ?[]const u8 {
+fn openLabel(raw: []const u8) ?[]const u8 {
+    const value = tool_open_target.recover(raw) orelse raw;
     if (std.mem.trim(u8, value, " \t\r\n").len == 0) return null;
     const is_location = std.mem.startsWith(u8, value, "skill:");
     if (!is_location and !std.Io.Dir.path.isAbsolute(value)) return value;
@@ -1046,6 +1048,7 @@ test "an open row names the skill, not the path it was opened by" {
         .{ .value = "/Users/example/.fx/skills/review/", .label = "review" },
         .{ .value = "/Users/example/.fx/skills/review/SKILL.md", .label = "review" },
         .{ .value = "skill:0000000000000013:1/review", .label = "review" },
+        .{ .value = "skill</arg_key:6124c78e><arg_value:6124c78e>review", .label = "review" },
         .{ .value = "/", .label = "/" },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value).?);

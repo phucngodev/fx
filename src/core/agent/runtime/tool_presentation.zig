@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
+const tool_open_target = @import("../../tooling/tool_open_target.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
@@ -288,7 +289,8 @@ pub const ProvisionalToolStatuses = struct {
             // A plain name can refer to a tool or a skill. Use the same catalog
             // as execution, without opening the file before the call starts.
             if (hooks.pending_tool_headers) {
-                if (tool_args.optionalStringArg(args, "open")) |target| {
+                if (tool_args.optionalStringArg(args, "open")) |raw_target| {
+                    const target = tool_open_target.recover(raw_target) orelse raw_target;
                     if (try toolbox.skillNamed(scratch.allocator(), self.skill_locations, target) != null) call.toolbox_entry = .skill;
                 }
             }

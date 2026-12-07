@@ -12,6 +12,7 @@ const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_code_cde_runtime = @import("app_code_cde_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const app_commands = @import("app_commands.zig");
@@ -46,6 +47,17 @@ const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
+
+/// Reports an event only after the drain applied it, and only for main. A
+/// subagent finishing must not mark the terminal's Code session idle.
+fn reportCodeCde(app: anytype, agent: anytype, event: *const WorkerEvent) void {
+    const App = @TypeOf(app.*);
+    if (comptime @hasField(App, "code_cde") and @hasField(App, "main_agent")) {
+        if (agent != &app.main_agent) return;
+        app_code_cde_runtime.reportWorkerEvent(app, event);
+    }
+}
+
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
 const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
 
@@ -1529,6 +1541,11 @@ pub fn Runtime(comptime App: type) type {
                 .{};
             const now_ms = io_mod.milliTimestamp();
             activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), now_ms);
+            if (comptime @hasField(AppAgent, "output_speed")) {
+                if (agent.output_speed.isStreaming() and !agent.stream.active) {
+                    agent.output_speed.stop(io_mod.awakeMilliTimestamp());
+                }
+            }
 
             if (comptime @hasField(App, "program_status")) {
                 // The turn-end sound waits for the same events and paced
@@ -2134,6 +2151,7 @@ pub fn Runtime(comptime App: type) type {
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
                         app.shell.render_requests.request(.footer);
                         try handlers.write_user_prompt(handlers.ctx, prompt.*);
+                        reportCodeCde(app, agent, &event);
                     },
                     .begin_prompt_with_skill_bindings => |begin| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -2151,6 +2169,7 @@ pub fn Runtime(comptime App: type) type {
                         } else {
                             try handlers.write_user_prompt(handlers.ctx, begin.prompt);
                         }
+                        reportCodeCde(app, agent, &event);
                     },
                     .begin_presented_prompt => |turn_id| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -2169,6 +2188,7 @@ pub fn Runtime(comptime App: type) type {
                         } else {
                             return error.PresentedPromptUnsupported;
                         }
+                        reportCodeCde(app, agent, &event);
                     },
                     .begin_resumed_prompt, .begin_continued_prompt => |started| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -2188,6 +2208,7 @@ pub fn Runtime(comptime App: type) type {
                             session_notices.continued_turn_notice
                         else
                             session_notices.resumed_request_notice);
+                        reportCodeCde(app, agent, &event);
                     },
                     .append_user_feedback, .append_agent_message => |text| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -2601,6 +2622,7 @@ pub fn Runtime(comptime App: type) type {
                             app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle.*);
                         }
                         try applyToolLifecycle(app, agent, handlers.tool_lifecycle, lifecycle.*);
+                        reportCodeCde(app, agent, &event);
                     },
                     .finish_prompt => |finished| {
                         var accepted = false;
@@ -2618,6 +2640,10 @@ pub fn Runtime(comptime App: type) type {
                         const stream_before_reset = agent.stream;
                         resetStream(app, agent, false);
                         app.shell.render_requests.request(.footer);
+                        // The turn has ended even if saving or presenting it
+                        // fails below, and this event is never retried. Report
+                        // before the handler can take over `presentation_text`.
+                        reportCodeCde(app, agent, &event);
                         const delivery = try handlers.append_history_turn(handlers.ctx, finished.*);
                         accepted = true;
                         switch (delivery) {
@@ -2939,6 +2965,9 @@ pub fn Runtime(comptime App: type) type {
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
             setReleasingCancelledHeld(agent, false);
             if (comptime @hasField(AppAgent, "cancel_line_entry_id")) agent.cancel_line_entry_id = 0;
+            if (comptime @hasField(AppAgent, "output_speed")) {
+                if (agent.output_speed.isStreaming()) agent.output_speed.stop(io_mod.awakeMilliTimestamp());
+            }
             agent.stream = .{};
             if (comptime @hasDecl(@TypeOf(app.shell), "clearHeldBlockBuffer")) {
                 if (!isSubagent(app, agent)) app.shell.clearHeldBlockBuffer();
@@ -2977,6 +3006,18 @@ pub fn Runtime(comptime App: type) type {
 
         fn applyTurnTokenProgress(app: *App, agent: *AppAgent, update: types.TurnTokenProgress) void {
             if (!agent.stream.active) return;
+
+            if (comptime @hasField(AppAgent, "output_speed")) {
+                const now_ms = io_mod.awakeMilliTimestamp();
+                if (!agent.output_speed.isStreaming()) agent.output_speed.start(now_ms);
+                const previous = agent.stream.token_progress.output_tokens;
+                // Only live estimates are token arrivals. A provider's exact
+                // usage at reconciliation replaces the estimate; recording
+                // that correction as a burst would inflate the final speed.
+                if (!update.output_exact and update.output_tokens > previous) {
+                    agent.output_speed.record(now_ms, update.output_tokens - previous);
+                }
+            }
 
             const changed = !std.meta.eql(agent.stream.token_progress, update);
             agent.stream.token_progress = update;
@@ -3689,6 +3730,7 @@ const FakeApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: FakeWorker = .{},
         stream: types.StreamState = .{},
+        output_speed: @import("../output/token_speed.zig").Engine = .{},
         session_title: std.ArrayList(u8) = .empty,
     } = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
@@ -4759,6 +4801,35 @@ test "core.app_worker_runtime applies turn token output as an absolute snapshot"
 
     try std.testing.expectEqual(@as(u64, 4), app.agent().stream.token_progress.output_tokens);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime measures output speed from token updates and freezes on reset" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().stream.active = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_token_update = .{ .output_tokens = 3, .output_exact = false } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_token_update = .{ .output_tokens = 10, .output_exact = false } });
+    try tickNoop(&app);
+
+    const speed = &app.agent().output_speed;
+    try std.testing.expect(speed.started);
+    try std.testing.expect(speed.isStreaming());
+    try std.testing.expectEqual(@as(u64, 10), speed.token_count);
+    try std.testing.expect(speed.value(io_mod.awakeMilliTimestamp()) != null);
+
+    // The provider's exact reconciliation replaces the estimate; it is not a
+    // burst of new output tokens.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_token_update = .{ .output_tokens = 20, .output_exact = true } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(@as(u64, 10), speed.token_count);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "status") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!speed.isStreaming());
+    try std.testing.expect(speed.value(io_mod.awakeMilliTimestamp()) != null);
 }
 
 test "core.app_worker_runtime applies only current monotonic turn phase updates" {

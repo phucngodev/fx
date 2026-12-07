@@ -155,9 +155,13 @@ fn isRetryableAgentNetworkError(err: anyerror) bool {
         isRetryableGatewayError(err);
 }
 
-/// A reply damaged on the way (malformed HTTP chunk framing or a stream event
-/// that was not JSON at all): the server answered, so this is not a lost
-/// connection.
+/// A reply fx could not read: the server answered, so this is not a lost
+/// connection, but it was damaged on the way (malformed HTTP chunk framing
+/// or a stream event that was not JSON at all). A stream that contradicts its
+/// own identity is here too: a proxy that blocks or fails over mid-stream
+/// restarts the completion under a new id or model, which reads as a conflict
+/// and is just as transient. A resend is safe because the reply never finished,
+/// so none of its calls ran.
 fn isUnreadableReply(err: anyerror) bool {
     return err == error.HttpChunkInvalid or
         err == error.MalformedGatewaySseEvent or
@@ -165,7 +169,8 @@ fn isUnreadableReply(err: anyerror) bool {
         err == error.MalformedXaiGrokSseEvent or
         err == error.MalformedChatCompletionsChunk or
         err == error.MalformedResponsesEvent or
-        err == error.MalformedMessagesEvent;
+        err == error.MalformedMessagesEvent or
+        err == error.ConflictingIdentity;
 }
 
 fn connectedIoFailure(
@@ -17205,6 +17210,8 @@ test "an unreadable stream event from any provider is an unreadable reply" {
         error.MalformedChatCompletionsChunk,
         error.MalformedResponsesEvent,
         error.MalformedMessagesEvent,
+        // A proxy that restarts the completion mid-stream: resend it.
+        error.ConflictingIdentity,
     }) |err| {
         errdefer std.debug.print("failed case: {t}\n", .{err});
         const evidence = networkFailureEvidence(err, .possibly_sent) orelse return error.TestExpectedNetworkFailureEvidence;

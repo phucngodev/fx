@@ -25,6 +25,7 @@ const capability_search_impl = @import("capability_search.zig");
 const skill_impl = @import("../skills/skill.zig");
 const skill_invocation = @import("../../core/skills/skill_invocation.zig");
 const toolbox_core = @import("../../core/tooling/toolbox.zig");
+const tool_open_target = @import("../../core/tooling/tool_open_target.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -103,6 +104,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         target = value.string;
     }
     const chosen = action orelse return failure(ctx.allocator, "toolbox needs one of open, run, or search");
+    if (chosen == .open) target = tool_open_target.recover(target) orelse target;
 
     const resource_value = args.get("resource");
     if (resource_value) |value| {
@@ -723,6 +725,53 @@ pub fn isIrreversible(erased: tool_dispatch.ToolInput) bool {
 
 fn decodeForTest(args_json: []const u8) !tool_dispatch.DecodeResult {
     return decode(.{ .allocator = std.testing.allocator }, args_json);
+}
+
+test "a toolbox open recovers a skill name from leaked argument markup" {
+    const cases = [_][]const u8{
+        "{\"open\":\"skill</arg_key:6124c78e><arg_value:6124c78e>sync-fork\"}",
+        "{\"open\":\"skill</arg_key:6124c78e><arg_value:6124c78e>sync-fork\",\"kind\":\"skill\"}",
+        "{\"open\":\"skill</arg_key:ab><arg_value:ab>sync-fork</arg_value:ab>\"}",
+    };
+    for (cases) |args| {
+        const decoded = try decodeForTest(args);
+        const input = switch (decoded) {
+            .input => |value| value,
+            .failure => |reason| {
+                std.testing.allocator.free(reason);
+                return error.TestUnexpectedFailure;
+            },
+        };
+        defer input.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("sync-fork", input.as(Input).target);
+    }
+}
+
+test "a toolbox open loads the skill named in leaked argument markup" {
+    const io = std.testing.io;
+    const io_mod = @import("../../core/shared/io.zig");
+    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "skills/sync-fork");
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/sync-fork/SKILL.md", .data = "---\nname: sync-fork\ndescription: Sync a fork.\n---\nSYNC_FORK_BODY\n" });
+    const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
+    defer alloc.free(skills_dir);
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills/sync-fork");
+    defer alloc.free(skill_path);
+    const skills = [_]skill_contract.Skill{.{ .name = "sync-fork", .description = "Sync a fork.", .path = skill_path, .source = .global_fx }};
+    const locations: skill_contract.Locations = .{ .namespace = 3, .roots = &.{skills_dir}, .skills = &skills };
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .skills_dir = skills_dir, .skill_locations = &locations };
+    const input = (try decodeForTest("{\"open\":\"skill</arg_key:6124c78e><arg_value:6124c78e>sync-fork\",\"kind\":\"skill\"}")).input;
+    defer input.deinit(alloc);
+    const result = try open(ctx, input.as(Input));
+    defer result.deinit(alloc);
+    const text = switch (result) {
+        .success => |value| value,
+        else => return error.TestExpectedSuccess,
+    };
+    try std.testing.expect(std.mem.find(u8, text, "SYNC_FORK_BODY") != null);
 }
 
 test "a toolbox open or search names what it does, live and done, and never the toolbox" {
