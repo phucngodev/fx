@@ -35,6 +35,8 @@ const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
+const custom_commands = @import("../custom_commands/custom_commands.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
 const copy_targets = @import("copy_targets.zig");
@@ -445,8 +447,52 @@ pub fn Handlers(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         pub fn route(app: *App, cmd: []const u8) !void {
+            if (try tryCustomCommand(app, cmd)) return;
             const handlers = commandHandlers(app);
             try command_router.route(app.slashRegistry(), &handlers, cmd);
+        }
+
+        /// Runs a custom command from `$FX_HOME/commands` by submitting its
+        /// expanded prompt. Returns false when `cmd` names no custom command.
+        fn tryCustomCommand(app: *App, cmd: []const u8) !bool {
+            if (comptime !@hasField(App, "custom_commands")) return false;
+            const prompt = (try app.custom_commands.expand(app.alloc, cmd)) orelse return false;
+            defer app.alloc.free(prompt);
+            if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) {
+                try app.writeDomainNotice(.{
+                    .topic = "commands",
+                    .tone = .warning,
+                    .body = "This custom command produced an empty prompt.",
+                }, true);
+                return true;
+            }
+            if (comptime @hasDecl(App, "submitCommandPrompt")) {
+                try app.submitCommandPrompt(prompt);
+            } else if (comptime @hasDecl(App, "submitUserPrompt")) {
+                try app.submitUserPrompt(prompt);
+            } else return false;
+            return true;
+        }
+
+        /// Loads custom commands after the first frame and shows any skipped
+        /// files as warnings. The tick calls it.
+        pub fn collectCustomCommandFacts(app: *App) !void {
+            if (comptime !@hasField(App, "custom_commands")) return;
+            if (app.shell.render_requests.hasReason(.first_frame)) return;
+            if (!app.custom_commands.loaded) {
+                try app.custom_commands.load(app.alloc, io_mod.homeDir(), builtin_commands.slash_registry);
+                app.shell.render_requests.request(.footer);
+            }
+            const warnings = app.custom_commands.takeWarnings();
+            defer custom_commands.Runtime.freeWarnings(app.alloc, warnings);
+            for (warnings) |warning| {
+                try app.writeDomainNotice(.{
+                    .topic = "commands",
+                    .tone = .warning,
+                    .body = warning.body,
+                }, true);
+            }
+            if (warnings.len > 0) app.shell.render_requests.request(.footer);
         }
 
         pub fn commandHandlers(app: *App) command_router.CommandHandlers {
@@ -4956,4 +5002,42 @@ test "/theme accepts a theme from an enabled mod" {
     defer app.deinit();
     try handleThemeCommand(&app, "modocean");
     try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named") == null);
+}
+
+test "custom command route submits its expanded prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "commands");
+    try tmp.dir.writeFile(io, .{ .sub_path = "commands/review.md", .data = "# Review\nReview $1" });
+    const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "commands");
+    defer alloc.free(dir_path);
+
+    const Fake = struct {
+        alloc: std.mem.Allocator,
+        custom_commands: custom_commands.Runtime = .{},
+        submitted: std.ArrayList(u8) = .empty,
+        notices: std.ArrayList(u8) = .empty,
+
+        pub fn submitCommandPrompt(self: *@This(), text: []const u8) !void {
+            self.submitted.clearRetainingCapacity();
+            try self.submitted.appendSlice(self.alloc, text);
+        }
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.notices.appendSlice(self.alloc, notice.body);
+        }
+    };
+
+    var app: Fake = .{ .alloc = alloc };
+    defer app.custom_commands.deinit(alloc);
+    defer app.submitted.deinit(alloc);
+    defer app.notices.deinit(alloc);
+    try app.custom_commands.loadAt(alloc, dir_path, .{});
+
+    try std.testing.expect(try Handlers(Fake).tryCustomCommand(&app, "/review src/main.zig"));
+    try std.testing.expectEqualStrings("# Review\nReview src/main.zig", app.submitted.items);
+    try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
+    try std.testing.expect(!try Handlers(Fake).tryCustomCommand(&app, "/unknown src/main.zig"));
 }

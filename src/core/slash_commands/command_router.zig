@@ -228,6 +228,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .sandbox => .{ .sandbox = payload },
         .monitor => .{ .monitor = payload },
         .version => .version,
+        .custom => .unknown,
     };
 }
 

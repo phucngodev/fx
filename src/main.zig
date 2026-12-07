@@ -119,6 +119,7 @@ const model_capabilities = @import("core/config/model_capabilities.zig");
 const prompt_policy = @import("core/config/prompt_policy.zig");
 const builtin_commands = @import("builtins/commands.zig");
 const command_specs = @import("core/slash_commands/command_specs.zig");
+const custom_commands = @import("core/custom_commands/custom_commands.zig");
 const builtin_context = @import("builtins/context.zig");
 const builtin_gateway = @import("builtins/gateway.zig");
 const builtin_providers = @import("builtins/providers.zig");
@@ -222,6 +223,8 @@ const ui_input = @import("ui/input/runtime.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
+const code_cde = @import("core/code_cde/code_cde.zig");
+const app_code_cde_runtime = @import("core/app/app_code_cde_runtime.zig");
 const shell_runtime = @import("ui/shell_runtime.zig");
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
@@ -541,6 +544,7 @@ const App = struct {
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slashRegistry();
         if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
+        if (self.custom_commands.combinedCommands()) |commands| registry.commands = commands;
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
@@ -761,6 +765,7 @@ const App = struct {
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_check: token_pass_check.State = .{},
     workspace_root: []u8 = &.{},
+    code_cde: code_cde.Client = .{},
     workspace_identity: statusline_identity.Runtime = .{},
     workspace_host: WorkspaceHostRuntime = .{},
     workspace: app_workspace_runtime.State = .{},
@@ -920,6 +925,8 @@ const App = struct {
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
     /// The themes `/theme` lists and completes.
     theme_catalog: @import("core/themes/themes.zig").Live = .{},
+    /// User-defined slash commands from `$FX_HOME/commands`.
+    custom_commands: custom_commands.Runtime = .{},
     /// What the live check last saw of the profile's theme.
     theme_sync: app_theme_runtime.State = .{},
     /// The theme the `/theme` list shows on screen while it moves.
@@ -1479,6 +1486,20 @@ const App = struct {
         kind: hooks.AttentionKind,
     ) void {
         NotificationAppRuntime.dispatchAttentionRequired(self, SessionAppRuntime.activeSessionId(agent), turn_id, kind);
+        // Code's status belongs to the terminal's main session. A subagent's
+        // prompt must not mark main as waiting while main's own turn runs.
+        if (agent == &self.main_agent) {
+            app_code_cde_runtime.needsInput(self, switch (kind) {
+                .permission => "Approve a command?",
+                .question => "Answer a question",
+                .route_recovery => "Model connection needs attention",
+            });
+        }
+    }
+
+    /// Starts reporting the session's activity to Code's `cde` socket.
+    pub fn configureCodeCde(self: *App) void {
+        app_code_cde_runtime.configure(self);
     }
 
     /// Must be called after init() returns so the AutoUpgrade thread
@@ -1557,6 +1578,9 @@ const App = struct {
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
+        // Sent on this thread with a bounded write. The process exits here, so
+        // the reporter thread is not joined and a queued event could be lost.
+        app_code_cde_runtime.sessionEnded(self);
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_wait` waits for it
         // within the exit's deadline.
@@ -1796,6 +1820,13 @@ const App = struct {
         AgentsAppRuntime.stopChildren(self, .cooperative);
         shutdown_trace.begin("worker_join");
         if (main_agent.worker_thread) |thread| thread.join();
+        shutdown_trace.begin("worker_thread_joined");
+        // The worker may still have been reporting to Code when shutdown was
+        // requested. Stop the reporter, send the last event on this thread with
+        // a bounded write, then free the reporter (R2.5).
+        self.code_cde.stop();
+        app_code_cde_runtime.sessionEnded(self);
+        self.code_cde.deinit();
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
@@ -1913,6 +1944,7 @@ const App = struct {
         RenderAppRuntime.releaseAppliedThemes(self);
         self.launch_completion.deinit();
         self.theme_catalog.deinit(self.alloc);
+        self.custom_commands.deinit(self.alloc);
         self.theme_preview.deinit();
         self.skills.deinit(std.heap.c_allocator);
         main_agent.context_snapshot.deinit(self.alloc);
@@ -2969,6 +3001,10 @@ const App = struct {
 
     pub fn submitUserPrompt(self: *App, text: []const u8) !void {
         try InputSubmitRuntime.submitUserPrompt(self, text);
+    }
+
+    pub fn submitCommandPrompt(self: *App, text: []const u8) !void {
+        try InputSubmitRuntime.submitCommandPrompt(self, text);
     }
 
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
@@ -4750,6 +4786,7 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
+        try app_commands.Handlers(App).collectCustomCommandFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);

@@ -48,6 +48,18 @@ fn managedSkillsDirFor(alloc: Allocator, home: []const u8, fx_home_parent: ?[]co
     const parent = fx_home_parent orelse return try profile_paths.managedSkillsDir(alloc, home);
     const real_parent = io_mod.realpathAlloc(alloc, parent) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => blk: {
+            // A sandbox can grant $FX_HOME while denying the walk from `/`
+            // that realpath performs. Derive the canonical parent from an
+            // opened handle so a custom FX_HOME still points at its skills.
+            var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent, .{}) catch
+                return try profile_paths.managedSkillsDir(alloc, home);
+            defer dir.close(io_mod.getIo());
+            break :blk io_mod.dirRealpathAlloc(alloc, dir, "") catch |path_err| switch (path_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return try profile_paths.managedSkillsDir(alloc, home),
+            };
+        },
         else => return try profile_paths.managedSkillsDir(alloc, home),
     };
     defer alloc.free(real_parent);

@@ -91,6 +91,9 @@ pub const SlashKind = enum {
     sandbox,
     monitor,
     version,
+    /// A user-defined command loaded from `$FX_HOME/commands`. Its strings
+    /// live in `DynamicSlashSpec` instead of the packed blob.
+    custom,
 };
 
 pub const OptionDoc = struct {
@@ -887,6 +890,15 @@ pub const SlashSpec = struct {
     requires_prompt_credential: bool = false,
 };
 
+/// Runtime strings for a custom slash command. A spec points at one through
+/// `PackedSlashSpec.dynamic`, so custom commands keep the same registry API
+/// and discovery order as built-ins without enlarging the packed blob.
+pub const DynamicSlashSpec = struct {
+    command: []const u8,
+    help_entry: []const u8,
+    description: []const u8,
+};
+
 pub const PackedSlashSpec = struct {
     command: PackedSpan,
     aliases: PackedSpan,
@@ -900,6 +912,7 @@ pub const PackedSlashSpec = struct {
     requires_args: bool,
     accepts_payload: bool,
     requires_prompt_credential: bool,
+    dynamic: ?*const DynamicSlashSpec = null,
 };
 
 fn rawSlashBytes(comptime specs: []const SlashSpec) usize {
@@ -987,6 +1000,7 @@ pub const SlashRegistry = struct {
     }
 
     pub fn commandText(self: SlashRegistry, spec: PackedSlashSpec) []const u8 {
+        if (spec.dynamic) |dynamic| return dynamic.command;
         return spec.command.slice(self.blob);
     }
 
@@ -995,10 +1009,12 @@ pub const SlashRegistry = struct {
     }
 
     pub fn helpEntry(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
+        if (spec.dynamic) |dynamic| return dynamic.help_entry;
         return spec.help_entry.optional(self.blob);
     }
 
     pub fn completionDescription(self: SlashRegistry, spec: PackedSlashSpec) ?[]const u8 {
+        if (spec.dynamic) |dynamic| return dynamic.description;
         return spec.completion_description.optional(self.blob);
     }
 
@@ -1411,7 +1427,7 @@ pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]cons
     if (prefix.len == 0 or prefix[0] != '/') return null;
     for (registry.commands) |spec| {
         if (registry.hidesFromMenu(spec)) continue;
-        if (spec.help_entry.isNull()) continue;
+        if (registry.helpEntry(spec) == null) continue;
         const command = registry.commandText(spec);
         if (std.mem.startsWith(u8, command, prefix) and command.len > prefix.len) {
             return command;
@@ -1463,7 +1479,7 @@ const SlashCommandMatches = struct {
     pub fn matchAt(self: SlashCommandMatches, position: usize) ?fuzzy_match.Match {
         const spec = self.registry.commands[position];
         if (self.registry.hidesFromMenu(spec)) return null;
-        if (spec.help_entry.isNull()) return null;
+        if (self.registry.helpEntry(spec) == null) return null;
         var buf: [completion_field_limit]fuzzy_match.Field = undefined;
         return fuzzy_match.match(self.prefix, completionFields(self.registry, spec, &buf));
     }
@@ -2984,6 +3000,7 @@ test "slash specs cover every SlashKind" {
     }
     inline for (@typeInfo(SlashKind).@"enum".field_values) |field_value| {
         const kind: SlashKind = @fromBackingInt(@intCast(field_value));
+        if (kind == .custom) continue;
         try std.testing.expect(seen[@backingInt(kind)]);
         _ = slashSpecPtr(registry, kind);
     }

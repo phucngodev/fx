@@ -1367,6 +1367,9 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
+            if (comptime agents.hasAgentField(App, "output_speed")) {
+                items.output_tps = agent.output_speed.value(io_mod.awakeMilliTimestamp());
+            }
             return items;
         }
 
@@ -6289,6 +6292,7 @@ const CoordinatorTestApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: CoordinatorTestWorker = .{},
         stream: types.StreamState = .{},
+        output_speed: @import("../output/token_speed.zig").Engine = .{},
     } = .{},
     skills: skill_runtime.Runtime = .{},
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
@@ -7406,6 +7410,36 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
         &buf,
     );
     try std.testing.expectEqualStrings("ask · opus 4.8 · 43k/1000k 4%", line);
+}
+
+test "core.app_render_runtime projects measured output speed to footer" {
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = std.testing.allocator,
+        .shell = .{},
+        .main_agent = .{ .output_speed = .{ .started = true, .final_tps = 45.24 } },
+    });
+    defer app.deinit();
+
+    const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
+        &app,
+        (&app).agent(),
+        model_capabilities.resolveForApp(CoordinatorTestApp, &app, "openai/gpt-6-astra"),
+    );
+    try std.testing.expectEqual(@as(?f64, 45.24), statusline.output_tps);
+    var buf: [128]u8 = undefined;
+    const line = ui_render.buildHintLine(
+        false,
+        true,
+        "openai/gpt-6-astra",
+        .ask,
+        false,
+        .auto,
+        false,
+        statusline,
+        100,
+        &buf,
+    );
+    try std.testing.expectEqualStrings("ask · gpt-6-astra · 45.2 tok/s", line);
 }
 
 test "core.app_render_runtime uses Gateway context window from resolved capabilities" {

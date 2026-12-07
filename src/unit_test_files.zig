@@ -109,6 +109,7 @@ test {
     _ = @import("core/app/app_auth_runtime.zig");
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
+    _ = @import("core/app/app_code_cde_runtime.zig");
     _ = @import("core/app/app_commands.zig");
     _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
@@ -216,6 +217,7 @@ test {
     _ = @import("core/cli/flag_placement.zig");
     _ = @import("core/cli/hook_verbs.zig");
     _ = @import("core/cli/settings_messages.zig");
+    _ = @import("core/code_cde/code_cde.zig");
     _ = @import("core/compactor/checkpoint.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/compactor/ledger.zig");
@@ -250,6 +252,7 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/custom_commands/custom_commands.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
@@ -454,6 +457,7 @@ test {
     _ = @import("core/output/output_contracts.zig");
     _ = @import("core/output/session_list_text.zig");
     _ = @import("core/output/status_note.zig");
+    _ = @import("core/output/token_speed.zig");
     _ = @import("core/output/transcript_presentation.zig");
     _ = @import("core/output/transcript_release.zig");
     _ = @import("core/output/turn_clock.zig");
